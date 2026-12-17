@@ -1,0 +1,46 @@
+# Local settings and recordings
+myperfdog_config.json
+fps_config.json
+sessions/
+*.json
+!examples/sample_session.json
+*.log
+*.csv
+*.bak
+
+# Python and packaged applications
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ios_build/
+build/
+dist/
+releases/
+out/
+*.egg-info/
+*.pyd
+*.so
+*.dylib
+*.exe
+*.dll
+*.msi
+*.zip
+*.7z
+*.tar.gz
+*.min.js
+*.apk
+*.ipa
+
+# Developer machine files
+.svn/
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.key
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
