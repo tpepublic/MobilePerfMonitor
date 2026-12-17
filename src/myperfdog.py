@@ -50,7 +50,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # imported lazily by the desktop UI below as well, so the command-line
 # collector remains usable on machines without a graphical environment.
 
-DEFAULT_ADB = "adb"
 DEFAULT_IOS_TOOL = os.environ.get("MYPERFDOG_TIDEVICE", "tidevice")
 IOS_DEVICE_TRANSPORT = {}  # UDID -> usbmux / mobdev2, refreshed by discovery
 REFRESH_MS_DEFAULT = 16.7          # 默认 60Hz 帧预算
@@ -82,6 +81,17 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.local/share"),
                               "MobilePerfMonitor")
 BUILD_DIR = os.environ.get("MOBILEPERFMONITOR_BUILD_DIR") or LOCAL_DATA_DIR
+
+
+def runtime_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.join(BUILD_DIR, "dist")
+
+
+def default_adb():
+    bundled = os.path.join(runtime_dir(), "adb.exe")
+    return bundled if os.path.isfile(bundled) else "adb"
 
 
 def _log_ui_error(tag, exc):
@@ -135,8 +145,7 @@ def available_ios_modern_tool():
     explicit = os.environ.get("MYPERFDOG_PYMOBILEDEVICE3")
     if explicit:
         return explicit
-    base = (os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False)
-            else os.path.join(BUILD_DIR, "dist"))
+    base = runtime_dir()
     candidates = (os.path.join(base, "MyPerfdogIOS", "MyPerfdogIOS.exe"),
                   os.path.join(base, "MyPerfdogIOS.exe"),
                   os.path.join(base, "dist", "MyPerfdogIOS", "MyPerfdogIOS.exe"),
@@ -8049,7 +8058,7 @@ desired2present histogram is as below:
 
 def main():
     ap = argparse.ArgumentParser(description="Android FPS 采集工具（无侵入）")
-    ap.add_argument("--adb", default=DEFAULT_ADB, help="adb 可执行文件路径（默认 %s）" % DEFAULT_ADB)
+    ap.add_argument("--adb", default=default_adb(), help="adb 可执行文件路径（优先使用程序自带的 adb）")
     ap.add_argument("--ios", action="store_true", help="使用随程序提供的 iOS 采集组件（配合 --ui）")
     ap.add_argument("--ios-tool", default=None, help="旧版 tidevice 可执行文件路径（回退用途）")
     ap.add_argument("--serial", default=None, help="设备序列号（多设备时必填）")

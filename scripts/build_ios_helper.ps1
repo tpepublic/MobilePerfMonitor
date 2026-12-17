@@ -10,9 +10,15 @@ $venvDir = Join-Path $buildRoot '.ios_build'
 $entry = Join-Path $projectDir 'src\ios_helper.py'
 
 if (-not $PythonExe) {
-    $PythonExe = (Get-Command python -ErrorAction Stop).Source
+    # The desktop build can still use Python 3.7 when a newer Python is on PATH.
+    foreach ($candidate in Get-Command python.exe -All -ErrorAction SilentlyContinue) {
+        if ($candidate.Source -like '*\Microsoft\WindowsApps\*') { continue }
+        & $candidate.Source -c 'import sys; sys.exit(sys.version_info < (3, 10))'
+        if ($LASTEXITCODE -eq 0) { $PythonExe = $candidate.Source; break }
+    }
 }
-& $PythonExe -c 'import sys; assert sys.version_info >= (3, 10), "Python 3.10+ required"'
+if (-not $PythonExe) { throw 'Set IOS_BUILD_PYTHON to a Python 3.10+ executable.' }
+& $PythonExe -c 'import sys; sys.exit(sys.version_info < (3, 10))'
 if ($LASTEXITCODE -ne 0) { throw 'iOS helper build requires Python 3.10 or newer.' }
 
 $venvPython = Join-Path $venvDir 'Scripts\python.exe'

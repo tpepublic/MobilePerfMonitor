@@ -26,7 +26,8 @@ Android 通过 adb 读取系统性能数据；iOS 通过随工具提供的 MyPer
 
 ## 前置条件
 
-- Android 源码模式需要 Python 3.7+（标准库和 Tkinter）及 `adb`；设备开启 USB 调试
+- Windows x64 用户可以直接解压[完整发行包](https://github.com/tpepublic/MobilePerfMonitor/releases/latest)运行。下载源码后，双击根目录的 `start_ui.bat` 自动准备环境并启动源码，或双击 `build_and_run.bat` 构建并启动 exe。首次准备组件需要联网，详见[项目首页](../README.md)。
+- Android 设备需要开启 USB 调试并授权。直接运行 Python 命令时，需要带 Tkinter 的 Python 3.7+，程序优先使用已准备好的 ADB，也可以通过 PATH 或 `--adb` 指定。
 - iOS 交付物包含 `MyPerfdog.exe` 和同目录的 `MyPerfdogIOS` 文件夹。直接运行主程序，不需要用户安装 Python、tidevice 或 pymobiledevice3。手机需已解锁并信任本机，电脑需有 Apple Mobile Device 驱动。启动采集时工具自动准备开发者镜像，再采集屏幕 FPS、整机 GPU 使用率、应用 CPU/物理内存及可用的电池数据；具体指标以设备返回的数据为准。iOS 17.0–17.3.1 在 Windows 上的隧道仍受系统权限和驱动限制，详见上游[连接说明](https://github.com/doronz88/pymobiledevice3/blob/master/docs/guides/ios17-tunnels.md)。
 - iOS 无线首次使用先通过 USB 信任电脑，手机和电脑接入同一局域网，在工具中选中 iPhone 并点击「无线连接」。工具会启用 Wi-Fi 连接并通过 USB 建立 iOS 17+ 开发者服务所需的 RemotePairing 记录；拔下 USB 后点击「刷新设备」，列表应显示「iOS 无线」。无线发现无需输入 IP。无线 FPS、GPU、CPU、内存和网络共用一条开发者连接，避免多个采样流互相断开。「无线连接」会先建立配对并验证开发者采集通道；若电脑 Wi-Fi 断开，即使手机保留 192.168.x.x 地址也无法无线采集。Windows 若始终发现不到无线设备，请检查 Apple Mobile Device 服务；Microsoft Store 的 Apple Devices 服务可能不向 usbmux 暴露无线设备，参见上游[安装说明](https://github.com/doronz88/pymobiledevice3/blob/master/docs/installation.md)。
 
