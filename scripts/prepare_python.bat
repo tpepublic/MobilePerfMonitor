@@ -1,6 +1,6 @@
 @echo off
 rem Called inside the launcher's setlocal. Keep all downloaded tools private.
-if not defined MOBILEPERFMONITOR_BUILD_DIR set "MOBILEPERFMONITOR_BUILD_DIR=%LOCALAPPDATA%\MobilePerfMonitor"
+if not defined MOBILEPERFMONITOR_BUILD_DIR for %%I in ("%~dp0..") do set "MOBILEPERFMONITOR_BUILD_DIR=%%~fI"
 set "TOOLS=%MOBILEPERFMONITOR_BUILD_DIR%\build\cpython-3.13.18"
 set "CHECK_PY=import sys, tkinter; sys.exit(sys.version_info < (3, 7))"
 if exist "%TOOLS%\ready" if exist "%TOOLS%\python\python.exe" goto portable

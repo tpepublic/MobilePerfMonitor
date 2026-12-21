@@ -25,6 +25,11 @@ IOS = ("MyPerfdogIOS.exe", "_internal/python3.dll", "_internal/base_library.zip"
 
 def runtime_package(build):
     archive = build / PACKAGE
+    # Reuse the verified download from an older installation for offline upgrades.
+    if build == ROOT and not archive.is_file() and os.environ.get("LOCALAPPDATA"):
+        previous = Path(os.environ["LOCALAPPDATA"]) / "MobilePerfMonitor" / PACKAGE
+        if previous.is_file():
+            archive = previous
     partial = archive
     if not archive.is_file():
         print("Downloading Android and iOS components from", URL)
@@ -52,20 +57,20 @@ def has_files(directory, names):
 
 
 def prepare_runtime(build):
-    dist = build / "dist"
-    helper = dist / "MyPerfdogIOS"
+    runtime = build / "runtime"
+    helper = runtime / "MyPerfdogIOS"
     stamp = helper / ".source-sha256"
     source = (ROOT / "src/ios_helper.py").read_bytes().replace(b"\r\n", b"\n")
     wanted = hashlib.sha256(source).hexdigest()
     installed = stamp.read_text(encoding="ascii").strip() if stamp.exists() else IOS_SHA256
     need_ios = installed != wanted or not has_files(helper, IOS)
-    need_adb = not has_files(dist, ADB)
+    need_adb = not has_files(runtime, ADB)
     use_prebuilt = need_ios and wanted == IOS_SHA256
-    dist.mkdir(parents=True, exist_ok=True)
+    (build / "sessions").mkdir(parents=True, exist_ok=True)
 
     # Never unpack the old desktop executable, user settings or sessions.
     if need_adb or use_prebuilt:
-        print("Preparing runtime files in", dist)
+        print("Preparing runtime files in", runtime)
         with ZipFile(runtime_package(build)) as bundle:
             for member in bundle.infolist():
                 if member.is_dir() or not member.filename.startswith("MobilePerfMonitor/"):
@@ -74,7 +79,7 @@ def prepare_runtime(build):
                 if not ((need_adb and name in ADB) or name.startswith("LICENSES/") or
                         (use_prebuilt and name.startswith("MyPerfdogIOS/"))):
                     continue
-                target = dist / name
+                target = runtime / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with bundle.open(member) as src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
@@ -86,14 +91,15 @@ def prepare_runtime(build):
             env.setdefault("IOS_BUILD_PYTHON", sys.executable)
         subprocess.check_call(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "RemoteSigned",
                                "-File", str(ROOT / "scripts/build_ios_helper.ps1")], env=env)
-    if not has_files(dist, ADB) or not has_files(helper, IOS):
-        raise RuntimeError("Incomplete Android or iOS runtime in %s" % dist)
+    if not has_files(runtime, ADB) or not has_files(helper, IOS):
+        raise RuntimeError("Incomplete Android or iOS runtime in %s" % runtime)
     if need_ios:
         stamp.write_text(wanted, encoding="ascii")
     sample = "examples/sample_session.json"
-    if not (dist / sample).is_file() or (ROOT / sample).read_bytes() != (dist / sample).read_bytes():
-        (dist / "examples").mkdir(exist_ok=True)
-        shutil.copy2(ROOT / sample, dist / sample)
+    if build != ROOT and (not (build / sample).is_file() or
+                          (ROOT / sample).read_bytes() != (build / sample).read_bytes()):
+        (build / "examples").mkdir(exist_ok=True)
+        shutil.copy2(ROOT / sample, build / sample)
 
 
 def build_python(build):
@@ -113,8 +119,7 @@ def build_python(build):
 
 
 def main():
-    build = Path(os.environ.get("MOBILEPERFMONITOR_BUILD_DIR") or
-                 Path(os.environ["LOCALAPPDATA"]) / "MobilePerfMonitor").resolve()
+    build = Path(os.environ.get("MOBILEPERFMONITOR_BUILD_DIR") or ROOT).resolve()
     if "--prepare-only" in sys.argv:
         prepare_runtime(build)
         return
@@ -126,7 +131,7 @@ def main():
                            str(ROOT / "packaging/myperfdog.spec")])
     prepare_runtime(build)
     try:
-        (staging / "MyPerfdog.exe").replace(build / "dist/MyPerfdog.exe")
+        (staging / "MyPerfdog.exe").replace(build / "MyPerfdog.exe")
     except PermissionError:
         raise RuntimeError("Close MyPerfdog.exe and retry. The previous EXE is still in place.")
 

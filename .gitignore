@@ -3,6 +3,7 @@ myperfdog_config.json
 fps_config.json
 sessions/
 *.json
+*.jsonl
 !examples/sample_session.json
 *.log
 *.csv
@@ -15,6 +16,7 @@ __pycache__/
 venv/
 .ios_build/
 build/
+/runtime/
 dist/
 releases/
 out/

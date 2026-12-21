@@ -43,8 +43,17 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+if __package__:
+    from . import android_sampler, gpu_counters, gpu_feed, perfdog_gpu
+else:
+    import android_sampler
+    import gpu_counters
+    import gpu_feed
+    import perfdog_gpu
 
 # Tkinter is part of the standard Python distribution on Windows.  It is
 # imported lazily by the desktop UI below as well, so the command-line
@@ -80,18 +89,40 @@ class ToolError(RuntimeError):
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.local/share"),
                               "MobilePerfMonitor")
-BUILD_DIR = os.environ.get("MOBILEPERFMONITOR_BUILD_DIR") or LOCAL_DATA_DIR
+BUILD_DIR = os.path.abspath(os.environ.get("MOBILEPERFMONITOR_BUILD_DIR") or PROJECT_DIR)
 
 
-def runtime_dir():
+def program_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.join(BUILD_DIR, "dist")
+    return BUILD_DIR
+
+
+def tool_dirs():
+    # Older release packages placed the device tools right beside the EXE.
+    base = program_dir()
+    return os.path.join(base, "runtime"), base, os.path.join(base, "dist")
+
+
+def session_directory(cfg):
+    """Resolve a portable default beside the desktop app, independent of the working directory."""
+    base = program_dir()
+    folder = cfg.get("data_dir") or "sessions"
+    # Older builds persisted the absolute default, even when the user never chose a folder.
+    old_defaults = (os.path.join(LOCAL_DATA_DIR, "dist", "sessions"),
+                    os.path.join(LOCAL_DATA_DIR, "data", "sessions"),
+                    os.path.join(os.path.dirname(base), "FPSMonitor", "sessions"))
+    if os.path.normcase(os.path.normpath(folder)) in map(os.path.normcase, old_defaults):
+        folder = "sessions"
+    return os.path.normpath(os.path.join(base, folder))
 
 
 def default_adb():
-    bundled = os.path.join(runtime_dir(), "adb.exe")
-    return bundled if os.path.isfile(bundled) else "adb"
+    for directory in tool_dirs():
+        bundled = os.path.join(directory, "adb.exe")
+        if os.path.isfile(bundled):
+            return bundled
+    return "adb"
 
 
 def _log_ui_error(tag, exc):
@@ -145,14 +176,11 @@ def available_ios_modern_tool():
     explicit = os.environ.get("MYPERFDOG_PYMOBILEDEVICE3")
     if explicit:
         return explicit
-    base = runtime_dir()
-    candidates = (os.path.join(base, "MyPerfdogIOS", "MyPerfdogIOS.exe"),
-                  os.path.join(base, "MyPerfdogIOS.exe"),
-                  os.path.join(base, "dist", "MyPerfdogIOS", "MyPerfdogIOS.exe"),
-                  os.path.join(base, "dist", "MyPerfdogIOS.exe"))
-    for candidate in candidates:
-        if os.path.isfile(candidate):
-            return candidate
+    for directory in tool_dirs():
+        for subdir in ("MyPerfdogIOS", ""):
+            candidate = os.path.join(directory, subdir, "MyPerfdogIOS.exe")
+            if os.path.isfile(candidate):
+                return candidate
     return shutil.which("pymobiledevice3")
 
 
@@ -276,7 +304,7 @@ def run_ios_modern(args, serial, timeout=180, tool=None, transport=None):
     tool = tool or available_ios_modern_tool()
     if not tool or not (os.path.isfile(tool) or shutil.which(tool)):
         raise ToolError("未找到随 MyPerfdog 分发的 iOS 采集组件；"
-                        "请保留 MyPerfdog.exe 旁边的 MyPerfdogIOS 文件夹。")
+                        "请保留 MyPerfdog.exe 旁边的 runtime 文件夹。")
     try:
         transport = transport or IOS_DEVICE_TRANSPORT.get(serial, "usbmux")
         env = None
@@ -413,7 +441,8 @@ def parse_ios_modern_line(line, kind):
                                       "voltage_mv": voltage_mv,
                                       "temperature": data.get("Temperature"),
                                       "capacity": data.get("CurrentCapacity"),
-                                      "charging": data.get("IsCharging") is True})]
+                                      "charging": data.get("IsCharging") is True or
+                                                  data.get("ExternalConnected") is True})]
     return None
 
 
@@ -518,14 +547,18 @@ def fetch_bs_uid_sum(adb, serial, timeout=40):
     return total
 
 
-def get_devices(adb):
+def adb_device_states(adb):
     out = run_cmd([adb, "devices"])
-    devs = []
-    for line in out.splitlines()[1:]:
+    devices = {}
+    for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            devs.append(parts[0])
-    return devs
+        if len(parts) >= 2 and parts[1] in ("device", "unauthorized", "offline"):
+            devices[parts[0]] = parts[1]
+    return devices
+
+
+def get_devices(adb):
+    return [d for d, state in adb_device_states(adb).items() if state == "device"]
 
 
 def adb_disconnected(error):
@@ -641,12 +674,14 @@ def parse_latency(text):
     return refresh_ns, frames
 
 
-def present_times(frames, col=2):
-    """取真实上屏时间戳序列（col=2 为 present 列）。
+def present_times(frames, col=None):
+    """优先用 actualPresentTime（索引 1），缺失时可用 frameReadyTime（索引 2）。
 
     同一 buffer 被重复显示时 present 时间戳相同，且记录可能乱序；
     真实上屏时间必然严格递增，因此只保留严格递增序列。
     """
+    if col is None:
+        return present_times(frames, 1) or present_times(frames, 2)
     times = []
     last = None
     for f in frames:
@@ -861,6 +896,20 @@ def summarize(frame_times_ms, duration_s, refresh_ms=REFRESH_MS_DEFAULT, fps_poi
     }
 
 
+def summarize_latency(ft, refresh_ms, stamps, rates):
+    """Each saved row represents one measured interval, including its start.
+    Exclude disabled periods from FPS and never infer a drop across a gap.
+    """
+    seconds = sum(ft) / 1000
+    result = summarize(ft, seconds, refresh_ms)
+    result["frames"] = len(ft)
+    result["avg_fps"] = round(len(ft) / seconds, 2) if seconds else 0.0
+    result["drop"] = sum(1 for i in range(1, min(len(stamps), len(rates)))
+                         if 0 < stamps[i] - stamps[i - 1] <= 1001
+                         and rates[i - 1] - rates[i] > DROP_DELTA)
+    return result
+
+
 def summarize_timestats(samples, refresh_ms=REFRESH_MS_DEFAULT, fps_points=None):
     """汇总 SurfaceFlinger 周期统计，不把每次 dump 误当作一帧。"""
     fps_points = fps_points or []
@@ -973,8 +1022,7 @@ def parse_battery_property_parcel(text):
     return None if value == -(1 << 63) else value
 
 
-def fetch_battery_current(adb, serial):
-    """BatteryManager CURRENT_NOW (uA) through the read-only Binder property."""
+def battery_property_txn(adb, serial):
     key = (adb, serial)
     txn = _BATTERY_PROPERTY_TXN.get(key)
     if txn is None:
@@ -985,6 +1033,12 @@ def fetch_battery_current(adb, serial):
             sdk = 0
         txn = 3 if 0 < sdk < 29 else 1
         _BATTERY_PROPERTY_TXN[key] = txn
+    return txn
+
+
+def fetch_battery_current(adb, serial):
+    """BatteryManager CURRENT_NOW (uA) through the read-only Binder property."""
+    txn = battery_property_txn(adb, serial)
     try:
         out = adb_shell(adb, serial,
                         ["service", "call", "batteryproperties", str(txn), "i32", "2"],
@@ -1011,7 +1065,110 @@ def parse_power_output(text):
     return None
 
 
-def fetch_power(adb, serial, prev=None, try_sysfs=True):
+# Title, display unit, colour, input series and scope of the estimate.
+FRAME_METRICS = {
+    "gpu_busy_ms_per_frame": ("GPU 每帧忙碌时间", "ms/帧", "#25c9cb", "gpu_usage",
+                              "整机 GPU 忙碌度折算 · 估算值"),
+    "app_cpu_ms_per_frame": ("应用 CPU 每帧消耗", "ms/帧", "#7ca9ff", "app_cpu",
+                             "应用多线程累计 · 单核 100%"),
+    "energy_mj_per_frame": ("整机每帧能耗", "mJ/帧", "#ffb347", "power",
+                            "整机放电功率折算 · 估算值"),
+}
+EXTRA_METRICS = (tuple(FRAME_METRICS) + tuple(gpu_counters.METRICS)
+                 + (gpu_counters.kgsl.READ_COVERAGE,))
+
+
+def gpu_read_coverage_label(pct):
+    """Keep rounding from crossing the acceptance or full-coverage boundary."""
+    minimum = gpu_counters.kgsl.MIN_AXI_COVERAGE_PCT
+    if pct < minimum <= round(pct, 1):
+        return "<%d%%" % minimum
+    if pct < 100 <= round(pct, 1):
+        return ">99.9%"
+    return "%.1f%%" % pct
+
+
+def external_power(row):
+    return len(row) > 5 and str(row[5]).endswith(("-plugged", "-charging"))
+
+
+def series_bounds_ms(series):
+    """A recording can start or finish without a single FPS sample."""
+    bounds = []
+    for key, points in series.items():
+        if not points or key in ("fps", "ft"):
+            continue
+        if key in ("t", "fps_t"):
+            bounds.append((points[0], points[-1]))
+        elif isinstance(points[0], (list, tuple)):
+            bounds.append((points[0][0], points[-1][0]))
+    if not bounds:
+        return None, None
+    return min(a for a, _ in bounds), max(b for _, b in bounds)
+
+
+def per_frame_series(series, source, interval, clock=None):
+    """Match each reading to its completed FPS window, keeping the sensor timestamp."""
+    stamps, rates = series.get("fps_t", []), series.get("fps", [])
+    aggregate = source in ("timestats", "ios")
+    durations = {s[0]: s[4] for s in series.get("timestats_samples", [])
+                 if len(s) > 4 and s[4]}
+
+    def fps_at(t):
+        if aggregate:
+            # TimeStats and Core Animation timestamp the end of the measured interval.
+            i = bisect_left(stamps, t)
+            if i >= len(stamps) or stamps[i] - t >= 1000 * durations.get(stamps[i], interval):
+                return None
+        elif clock and clock.get("origin_ms") is not None and interval == 1:
+            # An aligned device sample belongs to the second just ended.
+            # Only join a real complete window, never borrow across a gap.
+            origin = clock["origin_ms"]
+            edge = origin + round((t - origin) / 1000) * 1000
+            i = bisect_left(stamps, edge - 1000 - .1)
+            if abs(t - edge) > 250 or i >= len(stamps) or abs(stamps[i] + 1000 - edge) > .1:
+                return None
+        else:
+            # SurfaceFlinger latency buckets are labelled by their start second.
+            i = bisect_right(stamps, t) - 1
+            if i < 0 or t - stamps[i] >= 1000:
+                return None
+        return rates[i] if i < len(rates) else None
+
+    result = {}
+    for key, (_, _, _, raw, _) in FRAME_METRICS.items():
+        points = result[key] = []
+        power = raw == "power"
+        column = 3 if power else 1
+        for row in series.get(raw, []):
+            if len(row) <= column or (power and external_power(row)):
+                continue
+            value = row[column]
+            if value is None or not math.isfinite(value) or value < 0:
+                continue
+            if raw == "gpu_usage" and value > 100:
+                continue
+            fps = fps_at(row[0])
+            if fps is None or not math.isfinite(fps) or fps <= 0:
+                continue
+            # 1% of one second = 10 ms. mW / (frames/s) = mJ/frame.
+            points.append([row[0], round(value * (1 if power else 10) / fps, 4)])
+    return result
+
+
+def battery_power_mw(row):
+    """Battery terminal power magnitude, including plugged-in samples and old recordings."""
+    if len(row) < 4:
+        return None
+    if len(row) > 5 and row[5] in ("battery-service-plugged", "sysfs-plugged",
+                                   "ios-battery-charging"):
+        if row[1] is None or not row[2]:
+            return None
+        return round(abs(row[1]) * row[2] / 1e9, 2)
+    return row[3]
+
+
+def fetch_power(adb, serial, prev=None, try_sysfs=True, sample=None, sample_ms=None):
     """读取电池电流(uA)、电压(uV)、电量(%)。
 
     优先使用 BatteryManager CURRENT_NOW；不支持时尝试 sysfs，最后使用
@@ -1021,10 +1178,13 @@ def fetch_power(adb, serial, prev=None, try_sysfs=True):
           battery_state)。battery_state 含充电状态，避免把充电时的电流算作游戏功耗。
     功耗 = |电流| × 电压：power_mW = cur * vol / 1e9（uA × uV → mW）。
     """
-    try:
-        out = adb_shell(adb, serial, ["dumpsys", "battery"], timeout=10)
-    except ToolError:
-        out = ""
+    if sample is None:
+        try:
+            out = adb_shell(adb, serial, ["dumpsys", "battery"], timeout=10)
+        except ToolError:
+            out = ""
+    else:
+        out = sample
     counter = voltage = level = status = None
     plugged = False
     for line in out.splitlines():
@@ -1043,22 +1203,24 @@ def fetch_power(adb, serial, prev=None, try_sysfs=True):
         elif key in ("AC powered", "USB powered", "Wireless powered"):
             plugged = plugged or value.lower() == "true"
     state = {"status": status, "plugged": plugged} if out else None
-    voltage_uv = voltage * 1000 if voltage is not None else None
+    voltage_uv = voltage * 1000 if voltage and voltage > 0 else None
     # Some OEMs expose charge counter in mAh despite the Android API's uAh
     # contract.  Keep the heuristic only for the slow fallback estimate.
     counter_uah = (counter * 1000 if counter is not None and
                    0 < abs(counter) < 20000 else counter)
-    now = time.time()
+    now = time.time() if sample_ms is None else sample_ms / 1000
     nxt = (now, counter_uah) if counter_uah is not None else None
 
-    current = fetch_battery_current(adb, serial)
+    current = (fetch_battery_current(adb, serial) if sample is None
+               else parse_battery_property_parcel(sample))
+    if current is not None and abs(current) > 20000000:
+        current = None
+    # Keep the signed instantaneous reading. The battery status can lag a
+    # change in direction, especially at 100% with the USB cable connected.
     if current is not None and voltage_uv:
-        if status == 3:
-            current = -abs(current)
-        elif status == 2:
-            current = abs(current)
         return current, voltage_uv, level, nxt, "battery-service", state
 
+    sysfs_current = None
     if try_sysfs:
         for node in POWER_NODES:
             path = "/sys/class/power_supply/%s" % node
@@ -1068,18 +1230,26 @@ def fetch_power(adb, serial, prev=None, try_sysfs=True):
                 out = adb_shell(adb, serial, [script], timeout=10)
                 fields = dict(line.strip().split("=", 1) for line in out.splitlines()
                               if "=" in line)
-                cur = int(fields["current_now"])
-                vol = int(fields["voltage_now"])
+                if fields.get("voltage_now", "").isdigit():
+                    voltage_uv = voltage_uv or int(fields["voltage_now"]) or None
+                if fields.get("current_now", "").lstrip("-").isdigit():
+                    raw = int(fields["current_now"])
+                    if abs(raw) <= 20000000:
+                        sysfs_current = raw
+                cur = current if current is not None else sysfs_current
+                if cur is None:
+                    continue
                 cap = fields.get("capacity", "")
-                cap = int(cap) if cap.lstrip("-").isdigit() else None
-                if cur != 0 and vol != 0:
-                    if status == 3:
-                        cur = -abs(cur)
-                    elif status == 2:
-                        cur = abs(cur)
-                    return cur, vol, cap, nxt, "sysfs", state
+                cap = int(cap) if cap.isdigit() else level
+                if voltage_uv:
+                    src = "battery-service" if current is not None else "sysfs"
+                    return cur, voltage_uv, cap, nxt, src, state
             except (ToolError, KeyError, ValueError):
                 continue
+    if current is not None:
+        return current, voltage_uv, level, nxt, "battery-service", state
+    if sysfs_current is not None:
+        return sysfs_current, voltage_uv, level, nxt, "sysfs", state
     cur = None
     if nxt and prev and prev[0] is not None:
         dt = now - prev[0]
@@ -1133,7 +1303,7 @@ def _getprop(adb, serial, key):
         return ""
 
 
-def fetch_chip_info(adb, serial):
+def fetch_chip_info(adb, serial, minimal=False):
     """汇总芯片信息：SoC 平台、CPU 核心数、GPU 型号、Android 版本、ABI。
 
     GPU 型号取自 SurfaceFlinger 的 GLES 描述行（无 root 也可读）；
@@ -1165,7 +1335,12 @@ def fetch_chip_info(adb, serial):
         "mn=$(cat /sys/devices/system/cpu/cpu$c/cpufreq/cpuinfo_min_freq 2>/dev/null || echo NA); "
         "echo CORE$c=$mx,$mn; c=$((c+1)); done; "
         "echo GLES; "
-        "dumpsys SurfaceFlinger")
+        "dumpsys SurfaceFlinger | grep -m 1 'GLES:'; true")
+    if minimal:
+        # No renderer, memory or clock-range dump just to count CPU cores.
+        script = ("for k in ro.board.platform ro.product.cpu.abi ro.build.version.release; do "
+                  "echo $k=$(getprop $k); done; "
+                  "read p </sys/devices/system/cpu/possible; echo POSSIBLE=$p")
     try:
         out = adb_shell(adb, serial, [script], timeout=20)
     except ToolError:
@@ -1283,7 +1458,7 @@ def device_info_rows(info, gpu_freq=None):
     ]
 
 
-def fetch_cpu_all(adb, serial, cores, stat_prev=None, core_prev=None):
+def fetch_cpu_all(adb, serial, cores, stat_prev=None, core_prev=None, fields="FK"):
     """一次 adb 往返读 CPU 各核心频率(MHz) + /proc/stat 差分使用率(%)。
 
     cores 来自 /sys/devices/system/cpu/possible（缺省 8）。
@@ -1295,14 +1470,21 @@ def fetch_cpu_all(adb, serial, cores, stat_prev=None, core_prev=None):
     # adb shell 会把多参数按空格拼接且不保留引号，因此脚本必须作为单条命令字符串
     # 整体传递（设备端默认 shell 执行）；核心列表写死，避免依赖 seq。
     core_list = " ".join(str(i) for i in range(n))
-    script = (
-        "for c in %s; do f=/sys/devices/system/cpu/cpu$c/cpufreq/scaling_cur_freq; "
-        "[ -r $f ] && cat $f || echo NA; done; echo STAT; head -n %d /proc/stat" %
-        (core_list, n + 1))
+    script = ""
+    if "F" in fields:
+        script += ("for c in %s; do f=/sys/devices/system/cpu/cpu$c/cpufreq/scaling_cur_freq; "
+                   "if [ -r $f ] && read v < $f; then echo $v; else echo NA; fi; done; " % core_list)
+    script += "echo STAT"
+    if "K" in fields or "S" in fields:
+        script += "; head -n %d /proc/stat" % (n + 1 if "K" in fields else 1)
     try:
         out = adb_shell(adb, serial, [script], timeout=10)
     except ToolError:
-        return [], stat_prev, None, [], core_prev or {}
+        return [], None, None, [], {}
+    return parse_cpu_all(out, n, stat_prev, core_prev)
+
+
+def parse_cpu_all(out, n, stat_prev=None, core_prev=None):
     freq_mhz, stat_next, usage = [], None, None
     core_next = {}
     core_usage = [None] * n
@@ -1344,7 +1526,7 @@ def fetch_cpu_all(adb, serial, cores, stat_prev=None, core_prev=None):
     return freq_mhz, stat_next, usage, core_usage, core_next
 
 
-def fetch_gpu(adb, serial, gpu_type=None):
+def fetch_gpu(adb, serial, gpu_type=None, frequency=True, usage=True):
     """GPU 当前频率(MHz) 与使用率(%)。
 
     高通节点：kgsl 的 clock_mhz / gpubusy（或 /sys/kernel/gpu/* 软链）；
@@ -1353,12 +1535,15 @@ def fetch_gpu(adb, serial, gpu_type=None):
     全部节点无权限时返回 (None, None)，调用方据此标记"系统权限限制"。
     """
     family = "mali" if "mali" in (gpu_type or "").lower() else "adreno"
-    nodes = list(GPU_CLOCK_NODES) + list(GPU_BUSY_NODES)
+    nodes = list(GPU_CLOCK_NODES if frequency else ()) + list(GPU_BUSY_NODES if usage else ())
+    attributes = (["cur_freq"] if frequency else []) + (
+        ["load", "gpu_load", "gpu_busy_percentage", "utilization", "busy_time", "total_time"]
+        if usage else [])
     if family == "mali":
-        nodes += ["/sys/class/misc/mali0/device/utilization",
-                  "/sys/devices/platform/gpu/utilization",
-                  "/sys/class/misc/mali0/device/clock",
-                  "/sys/class/misc/mali0/device/cur_freq"]
+        if usage:
+            nodes += ["/sys/class/misc/mali0/device/utilization", "/sys/devices/platform/gpu/utilization"]
+        if frequency:
+            nodes += ["/sys/class/misc/mali0/device/clock", "/sys/class/misc/mali0/device/cur_freq"]
     try:
         # cat 多个节点时，一个无权限/不存在就会返回非零，丢掉其它可读节点。
         # 逐节点标记输出，且最后保持成功状态。
@@ -1367,10 +1552,11 @@ def fetch_gpu(adb, serial, gpu_type=None):
                   "[ -n \"$v\" ] && echo $f=$v; done; "
                   "for d in /sys/class/devfreq/*; do "
                   "case \"$d\" in *gpu*|*mali*|*kgsl*) "
-                  "for n in cur_freq load gpu_load gpu_busy_percentage utilization busy_time total_time; do "
+                  "for n in %s; do "
                   "f=$d/$n; [ -r \"$f\" ] || continue; "
                   "IFS= read -r v < \"$f\" 2>/dev/null; "
-                  "[ -n \"$v\" ] && echo $f=$v; done;; esac; done; true" % " ".join(nodes))
+                  "[ -n \"$v\" ] && echo $f=$v; done;; esac; done; true" %
+                  (" ".join(nodes), " ".join(attributes)))
         out = adb_shell(adb, serial, [script], timeout=10)
     except ToolError:
         return None, None
@@ -1425,7 +1611,7 @@ def parse_gpu_output(out, family="adreno"):
     return freq, busy
 
 
-def parse_proc_cpu_ticks(text):
+def parse_proc_cpu_ticks(text, compact=False, include_start=False):
     """从 /proc/PID/stat 取 PID 与 utime+stime，兼容 comm 中的空格/括号。"""
     line = text.strip()
     end = line.rfind(")")
@@ -1434,7 +1620,14 @@ def parse_proc_cpu_ticks(text):
     try:
         pid = int(line.split("(", 1)[0].strip())
         fields = line[end + 1:].split()  # 首项是 field 3 (state)
-        return pid, int(fields[11]) + int(fields[12])
+        if compact:
+            if len(fields) != 2:
+                return None
+            ticks, start = map(int, fields)
+        else:
+            ticks = int(fields[11]) + int(fields[12])
+            start = int(fields[19]) if len(fields) > 19 else None
+        return (pid, ticks, start) if include_start else (pid, ticks)
     except (IndexError, ValueError):
         return None
 
@@ -1472,7 +1665,7 @@ def fetch_app_cpu_ticks(adb, serial, pkg):
         return None
 
 
-def parse_app_metrics_output(out):
+def parse_app_metrics_output(out, compact=False, include_start=False):
     """解析进程 stat/status 和 dumpsys battery；缺项独立返回 None。"""
     ticks, rss_mb, threads, temp_c, app_pid = None, None, None, None, None
     app_threads = {}
@@ -1485,7 +1678,7 @@ def parse_app_metrics_output(out):
         if section == "APP_PID" and line.isdigit():
             app_pid = int(line)
         elif section == "APP_STAT" and ticks is None:
-            ticks = parse_proc_cpu_ticks(line)
+            ticks = parse_proc_cpu_ticks(line, compact, include_start)
         elif section == "APP_STATUS":
             match = re.match(r"VmRSS:\s*(\d+)\s*kB", line)
             if match:
@@ -1494,10 +1687,10 @@ def parse_app_metrics_output(out):
             if match:
                 threads = int(match.group(1))
         elif section == "APP_THREADS":
-            stat = parse_proc_cpu_ticks(line)
+            stat = parse_proc_cpu_ticks(line, compact, include_start)
             start, end = line.find("("), line.rfind(")")
             if stat and 0 <= start < end:
-                app_threads[stat[0]] = (line[start + 1:end], stat[1])
+                app_threads[stat[0]] = (line[start + 1:end],) + stat[1:]
         elif section == "BATTERY":
             match = re.match(r"temperature:\s*(-?\d+)", line, re.I)
             if match:
@@ -1557,9 +1750,12 @@ def calculate_thread_cpu(prev, current, total_ticks, cores):
         return []
     scale = float(cores or 1) * 100.0 / total_ticks
     result = []
-    for tid, (name, ticks) in current.items():
+    for tid, record in current.items():
+        name, ticks = record[:2]
         previous = prev.get(tid)
-        if previous and previous[0] == name and ticks >= previous[1]:
+        # Linux may reuse a TID and comm. Compare field 22 when available.
+        if (previous and previous[0] == name and previous[2:] == record[2:]
+                and ticks >= previous[1]):
             result.append([tid, name, round((ticks - previous[1]) * scale, 1)])
     return sorted(result, key=lambda item: (-item[2], item[0]))
 
@@ -1592,9 +1788,28 @@ def top_thread_series(rows, limit=5, recent_ms=15000):
     return timestamps, labels, columns
 
 
+# Keep the original series indices for replay, including the original Swap PSS.
+MEMORY_USAGE_LINES = (
+    (1, "Memory (PSS)", "#e050d1"),
+    (20, "SwapMemory (VmSwap)", "#4dd0e1"),
+    (5, "Swap PSS", "#78b42d"),
+    (10, "PrivateDirty", "#ff8c48"),
+    (11, "PrivateClean", "#46c6c1"),
+    (6, "VirtualMemory", "#5687e5"),
+    (21, "AvailableMemory (Android)", "#f77eb6"),
+    (12, "MemAvailable (整机)", "#e2ae37"),
+    (13, "JavaHeap (PSS)", "#ae6de3"),
+)
+
+DEVICE_MEMORY_QUERY = "grep -E '^(MemAvailable|MemFree|Cached):' /proc/meminfo 2>/dev/null; "
+THERMAL_LINES = (("电池", "#ff6b6b"), ("CPU最高", "#ff9d3d"),
+                 ("GPU最高", "#c792ea"), ("CPU (cpuss-0)", "#4dd0e1"))
+
+
 def parse_meminfo_summary(out):
     """解析 dumpsys meminfo 的进程内存、分类 PSS 及 /proc 补充数据。"""
     values = {}
+    system_kib = {}
     in_summary = False
     table_keys = {"Native Heap": "native", "Dalvik Heap": "dalvik_heap",
                   "Dalvik Other": "dalvik_other", "Stack": "stack",
@@ -1617,9 +1832,12 @@ def parse_meminfo_summary(out):
         match = re.match(r"VmSize:\s*(\d+)\s*kB", item)
         if match:
             values["vss"] = round(int(match.group(1)) / 1024.0, 1)
-        match = re.match(r"MemAvailable:\s*(\d+)\s*kB", item)
+        match = re.match(r"VmSwap:\s*(\d+)\s*kB", item)
         if match:
-            values["available_memory"] = round(int(match.group(1)) / 1024.0, 1)
+            values["vm_swap"] = round(int(match.group(1)) / 1024.0, 1)
+        match = re.fullmatch(r"(MemAvailable|MemFree|Cached):\s*(\d+)\s*kB", item)
+        if match:
+            system_kib[match.group(1)] = int(match.group(2))
         if item == "App Summary":
             in_summary = True
             continue
@@ -1642,6 +1860,11 @@ def parse_meminfo_summary(out):
                 values[key] = round(int(raw) / 1024.0, 1)
     if "egl" in values or "gl_mtrack" in values:
         values["gl"] = round(values.get("egl", 0) + values.get("gl_mtrack", 0), 1)
+    if "MemAvailable" in system_kib:
+        values["available_memory"] = round(system_kib["MemAvailable"] / 1024.0, 1)
+    # Android 14 Process.getFreeMemory sums the raw KiB. PerfDog reports whole MiB.
+    if "MemFree" in system_kib and "Cached" in system_kib:
+        values["android_avail"] = (system_kib["MemFree"] + system_kib["Cached"]) // 1024
     return values
 
 
@@ -1649,17 +1872,17 @@ def fetch_meminfo_summary(adb, serial, pid):
     if not pid:
         return {}
     try:
-        script = ("dumpsys meminfo %d; grep '^VmSize:' /proc/%d/status 2>/dev/null; "
-                  "grep '^MemAvailable:' /proc/meminfo 2>/dev/null; true" %
-                  (int(pid), int(pid)))
+        script = ("dumpsys meminfo %d; grep -E '^(VmSize|VmSwap):' /proc/%d/status 2>/dev/null; " %
+                  (int(pid), int(pid))) + DEVICE_MEMORY_QUERY + "true"
         return parse_meminfo_summary(adb_shell(adb, serial, [script], timeout=10))
     except (ToolError, ValueError):
         return {}
 
 
 def parse_thermal_output(out):
-    """读取 thermal_zone 的 CPU/GPU/电池传感器；同类多个节点取最高实测值。"""
+    """保留最高温，并单独记录按类型而非节点序号识别的 cpuss-0。"""
     groups = {"cpu": [], "gpu": [], "battery": []}
+    cpuss = None
     for line in out.splitlines():
         parts = line.strip().split()
         if len(parts) != 3 or not parts[0].startswith("thermal_zone"):
@@ -1672,13 +1895,19 @@ def parse_thermal_output(out):
         value = raw / 1000.0 if abs(raw) > 1000 else raw
         if not 10.0 <= value <= 150.0:
             continue
-        if re.match(r"^cpu(?:[-_0-9]|$)", name):
+        if re.match(r"^cpu(?:ss)?(?:[-_0-9]|$)", name):
             groups["cpu"].append(value)
+            if name == "cpuss-0":
+                # Keep the whole-degree reading separate from the rounded peak.
+                cpuss = int(value)
         elif name.startswith(("gpu", "gpuss")):
             groups["gpu"].append(value)
         elif name in ("battery", "batt_temp", "battery_therm"):
             groups["battery"].append(value)
-    return {key: round(max(vals), 1) for key, vals in groups.items() if vals}
+    result = {key: round(max(vals), 1) for key, vals in groups.items() if vals}
+    if cpuss is not None:
+        result["cpuss_0"] = cpuss
+    return result
 
 
 def discover_thermal_nodes(adb, serial):
@@ -1697,7 +1926,7 @@ def discover_thermal_nodes(adb, serial):
         if len(parts) != 2 or not re.fullmatch(r"thermal_zone\d+", parts[0]):
             continue
         name = parts[1].lower()
-        if (re.match(r"^cpu(?:[-_0-9]|$)", name) or name.startswith(("gpu", "gpuss")) or
+        if (re.match(r"^cpu(?:ss)?(?:[-_0-9]|$)", name) or name.startswith("gpu") or
                 name in ("battery", "batt_temp", "battery_therm")):
             nodes.append((parts[0], parts[1]))
     return nodes
@@ -1712,7 +1941,7 @@ def fetch_thermal(adb, serial, nodes=None):
               "z=${pair%%:*}; t=${pair#*:}; f=/sys/class/thermal/$z/temp; "
               "[ -r \"$f\" ] || continue; IFS= read -r v < \"$f\"; "
               "echo \"$z $t $v\"; done; true" %
-              " ".join("%s:%s" % pair for pair in nodes))
+              " ".join(shlex.quote("%s:%s" % pair) for pair in nodes))
     try:
         return parse_thermal_output(adb_shell(adb, serial, [script], timeout=10))
     except ToolError:
@@ -1727,6 +1956,11 @@ def default_session_path(pkg, layer):
     now = time.time()
     return "%s_%s_%03d.json" % (
         tag, time.strftime("%Y%m%d_%H%M%S", time.localtime(now)), int(now * 1000) % 1000)
+
+
+def new_session_path(directory, pkg, layer):
+    os.makedirs(directory, exist_ok=True)
+    return os.path.join(directory, default_session_path(pkg, layer))
 
 
 def session_export_stem(save_path, pkg, layer):
@@ -1833,6 +2067,15 @@ def parse_device_status_output(out):
         match = re.search(r"Thermal Status:\s*([0-6])\b", line)
         if match:
             result["thermal_status"] = int(match.group(1))
+        # Android Thermal HAL types 0/1 are CPU/GPU. Cached values are a
+        # fallback on builds that restrict /sys/class/thermal to system apps.
+        if "Current temperatures from HAL" in line:
+            result.pop("sensor_temps", None)
+        match = re.search(r"Temperature\{mValue=(-?\d+(?:\.\d+)?),\s*mType=([01])\b", line)
+        if match and 10 <= float(match.group(1)) <= 150:
+            sensor = ("cpu", "gpu")[int(match.group(2))]
+            temps = result.setdefault("sensor_temps", {})
+            temps[sensor] = max(temps.get(sensor, 0), round(float(match.group(1)), 1))
         match = re.search(r"mCachedBrightnessInfo\.brightness=([0-9.]+)", line)
         if match:
             result["brightness_pct"] = round(float(match.group(1)) * 100, 1)
@@ -1862,19 +2105,28 @@ def parse_device_status_output(out):
     return result
 
 
-def fetch_device_status(adb, serial, cores):
-    """One ADB round trip for four system indicators and readable CPU limits."""
-    script = ("dumpsys thermalservice | grep 'Thermal Status:'; "
-              "dumpsys display | grep -E 'DisplayDeviceInfo\\{|mCachedBrightnessInfo.brightness='; "
-              "dumpsys battery | grep 'level:'; "
-              "for c in %s; do f=/sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq; "
-              "[ -r $f ] && echo CPU$c=$(cat $f 2>/dev/null); done; "
-              "for p in /sys/devices/system/cpu/cpufreq/policy*; do "
-              "f=$p/scaling_max_freq; [ -r $f ] || continue; "
-              "v=$(cat $f 2>/dev/null); [ -n \"$v\" ] || continue; "
-              "for c in $(cat $p/related_cpus 2>/dev/null); do "
-              "echo CPU_POLICY$c=$v; done; done; true" %
-              " ".join(str(i) for i in range(max(1, int(cores or 8)))))
+def device_status_script(needs, cores):
+    script = ""
+    if "thermal_status" in needs:
+        script += ("dumpsys thermalservice | grep -E 'Thermal Status:|Current temperatures from HAL|"
+                   "Temperature\\{mValue='; ")
+    if needs & {"brightness", "refresh_rate"}:
+        script += "dumpsys display | grep -E 'DisplayDeviceInfo\\{|mCachedBrightnessInfo.brightness='; "
+    if "battery_level" in needs:
+        script += "dumpsys battery | grep 'level:'; "
+    if "cpu_limits" in needs:
+        script += ("for c in %s; do f=/sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq; "
+                   "[ -r $f ] && read v < $f && echo CPU$c=$v; done; "
+                   "for p in /sys/devices/system/cpu/cpufreq/policy*; do "
+                   "f=$p/scaling_max_freq; [ -r $f ] && read v < $f || continue; "
+                   "read cpus < $p/related_cpus || continue; for c in $cpus; do "
+                   "echo CPU_POLICY$c=$v; done; done; " %
+                   " ".join(str(i) for i in range(max(1, int(cores or 8)))))
+    return script
+
+
+def fetch_device_status(adb, serial, cores, needs=android_sampler.BASE):
+    script = device_status_script(needs, cores) + "true"
     result = parse_device_status_output(adb_shell(adb, serial, [script], timeout=15))
     result["cpu_limits"].extend([None] * max(0, int(cores or 8) - len(result["cpu_limits"])))
     return result
@@ -1889,7 +2141,7 @@ def fetch_package_uid(adb, serial, pkg):
     return int(match.group(1)) if match else None
 
 
-def fetch_network_bytes(adb, serial, uid):
+def fetch_network_bytes(adb, serial, uid, clock=None):
     """Force a netstats poll, then sum untagged UID histories into byte counters."""
     script = ("dumpsys netstats --poll >/dev/null 2>&1; "
               "dumpsys netstats detail | awk -v target=%d '"
@@ -1901,9 +2153,14 @@ def fetch_network_bytes(adb, serial, uid):
               "if($i ~ /^rb=/)rx+=substr($i,4); "
               "if($i ~ /^tb=/)tx+=substr($i,4)}} "
               "END{if(found)printf \"%%.0f %%.0f\\n\",rx,tx}'" % int(uid))
-    out = adb_shell(adb, serial, [script], timeout=15)
-    match = re.fullmatch(r"\s*(\d+)\s+(\d+)\s*", out)
-    return (int(match.group(1)), int(match.group(2))) if match else None
+    sent = time.time() * 1000
+    out = adb_shell(adb, serial, [script + ("; " + android_sampler.UPTIME if clock else "")], timeout=15)
+    match = re.fullmatch(r"\s*(\d+)\s+(\d+)\s*", out.partition("MPM_BOOT=")[0])
+    if match:
+        values = (int(match[1]), int(match[2]))
+        if clock:
+            return values + (android_sampler.shell_time(out, clock, sent, time.time() * 1000),)
+        return values
 
 
 def network_rate_kib(prev, current):
@@ -1942,22 +2199,50 @@ class CollectorHub:
         self._power_sysfs_failed = False  # sysfs 电池节点不可读后不再重复探测
         self._last_layer_probe_s = 0.0
         self.lock = threading.Lock()
+        self._changed = threading.Condition(self.lock)
+        self._pid_lock = threading.Lock()
+        self._pid_time = 0.0
+        self._jobs = {}
+        self.required = android_sampler.BASE
+        self._active = frozenset()
+        self._epochs = {}
+        self.sample_breaks = {}
+        self._system_session = None
+        self.device_clock = android_sampler.DeviceClock()
+        self._frame_generation = None
+        self._clock_attempted = False
+        self._gpu_probe_at = self._system_retry_at = 0.0
+        self._device_epochs = {}
+        self._thermal_fallback = {}
+        self._fps_job = self._network_job = None
         self.frames = deque()          # (t_ms, present_ns, frame_time_ms)
         self.fps_points = deque()      # (t_ms, fps)
         self.timestats_samples = deque()  # (t_ms, total, avg_fps, histogram, sampled_s)
-        self.power_points = deque()    # (t_ms, current_uA, voltage_uV, power_mW, capacity, source)
+        self.power_points = deque()    # (t_ms, current_uA, voltage_uV, discharge_mW, capacity, source)
         self.power_note = None
+        self.gpu_points = {key: deque() for key in gpu_counters.METRICS}
+        self.gpu_read_coverage = deque()
+        self.gpu_selection = frozenset(gpu_counters.METRICS)
+        self.gpu_breaks = {}
+        self._gpu_recorded_names = {}
+        self._gpu_collecting = False
+        self._gpu_received = False
+        self.gpu_monitor = None
+        self.gpu_feed_path = ""
+        self.gpu_device_id = ""
+        self._gpu_thread = None
         self.started_at = time.time()
         self.total_frames = 0
         self.running = False
-        self.paused = False
+        self._paused = False
         self.error = None
         self.warning = None
         self.refresh_ms = REFRESH_MS_DEFAULT
         self.replay_meta = None
         self.replay_series = None
         self.last_present = None
-        self.latency_col = 2          # layer latency uses present-time column
+        self.latency_col = 1          # SurfaceFlinger actualPresentTime
+        self._frame_offset_ms = None
         self._sec_start = None
         self._sec_count = 0
         self._thread = None
@@ -1973,18 +2258,18 @@ class CollectorHub:
         self.app_rss_points = deque()    # (t_ms, resident MiB)
         self.app_thread_points = deque() # (t_ms, thread count)
         # 前 9 个内存列保持旧会话索引兼容；其余为 PerfDog 风格的 Usage/Detail 曲线。
-        self.app_memory_points = deque() # (t, PSS, RSS, Native, Graphics, Swap, VSS, GL, Unknown, GFX, Dirty, Clean, Available, Java, Dalvik, DalvikOther, Stack, Cursor, Ashmem, OtherDev), MiB
+        self.app_memory_points = deque() # (t, PSS, RSS, Native, Graphics, SwapPss, VSS, GL, Unknown, GFX, Dirty, Clean, MemAvailable, Java, Dalvik, DalvikOther, Stack, Cursor, Ashmem, OtherDev, VmSwap, Android availMem), MiB
         self.thread_cpu_points = deque() # (t_ms, [[tid, name, cpu_pct], ...])
         self.battery_temp_points = deque() # (t_ms, Celsius)
-        self.thermal_points = deque()    # (t_ms, Battery, CPU max sensor, GPU max sensor), Celsius
+        self.thermal_points = deque()    # (t_ms, battery, CPU max, GPU max[, cpuss-0]), Celsius
         self.thermal_status_points = deque() # (t_ms, Android throttling status 0-6)
         self.brightness_points = deque() # (t_ms, actual display brightness %)
         self.refresh_points = deque() # (t_ms, active display mode Hz)
         self.battery_level_points = deque() # (t_ms, battery level %)
         self.cpu_limit_points = deque() # (t_ms, [scaling_max_freq MHz per core])
         self._thermal_nodes = None
-        self._app_cpu_prev = None        # (pid, process_ticks)
-        self._thread_cpu_prev = None      # (pid, {tid: (name, ticks)})
+        self._app_cpu_prev = None        # (pid, process_ticks, start_time)
+        self._thread_cpu_prev = None      # (pid, {tid: (name, ticks, start_time)})
         self._latest_app_pid = None
         self.app_process_available = None
         self.app_memory_available = None
@@ -2000,14 +2285,19 @@ class CollectorHub:
         self.gpu_usage_available = None
         self._stat_prev = None           # /proc/stat 差分基线
         self._core_stat_prev = {}        # /proc/stat 各核心差分基线
-        self._chip_fetched = False
+        self._chip_fetched = self._chip_minimal = False
 
     # -- 生命周期
 
     def start(self):
         if self.replay_series is not None:
             return
-        self.running = True
+        with self.lock:
+            if self.running:
+                return
+            self.running = True
+            self._update_jobs()
+            self._start_gpu_counters()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         self._aux_thread = threading.Thread(target=self._run_aux, daemon=True)
@@ -2016,6 +2306,101 @@ class CollectorHub:
         self._memory_thread.start()
         self._network_thread = threading.Thread(target=self._run_network, daemon=True)
         self._network_thread.start()
+
+    def set_gpu_counters(self, metrics):
+        """Apply the latest Android selection without blocking Tk on ADB shutdown."""
+        selected = frozenset(metrics)
+        if not selected.issubset(self.gpu_points):
+            raise ValueError("unknown GPU metric")
+        with self.lock:
+            if (self.replay_series is not None or self.source == "ios"
+                    or selected == self.gpu_selection):
+                return
+            self.gpu_selection = selected
+            if self._gpu_collecting and self.gpu_monitor is not None:
+                # collect() drains the KGSL shutdown report and releases its
+                # producer before the worker starts the last requested set.
+                self.gpu_monitor.stopped.set()
+            elif self.running:
+                self._start_gpu_counters()
+
+    def _start_gpu_counters(self):
+        selected = self.gpu_selection
+        if (not selected or self.paused or self._gpu_collecting or not self.running
+                or self.source == "ios" or self.replay_series is not None):
+            return
+        first = set(selected)
+        if self.gpu_feed_path:
+            monitor = gpu_feed.LiveCounters(self.gpu_feed_path, self.gpu_device_id or self.serial,
+                                            metrics=selected)
+        else:
+            monitor = gpu_counters.GpuCounters(self.adb, self.serial, log=write_ui_log,
+                                               metrics=selected,
+                                               on_kgsl_restart=lambda: first.update(selected))
+            if android_sampler.fields(self.required) or self.required & {"power", "current", "fps"}:
+                monitor.device_clock = self.device_clock
+        self.gpu_monitor = monitor
+        self._gpu_collecting = True
+        self._gpu_received = False
+
+        def emit(t, values):
+            with self.lock:
+                if (not self.running or self.paused or self.gpu_monitor is not monitor
+                        or monitor.stopped.is_set()):
+                    return
+                for key, value in values.items():
+                    if key not in selected:
+                        continue
+                    if key in first:
+                        first.remove(key)
+                        if self.gpu_points[key]:
+                            self.gpu_breaks.setdefault(key, []).append(t)
+                    self.gpu_points[key].append((t, value))
+                    self._gpu_received = True
+                    if key in monitor.names:
+                        self._gpu_recorded_names[key] = monitor.names[key]
+                if (gpu_counters.kgsl.READ_RATE in selected
+                        and getattr(monitor, "source", None) == gpu_counters.kgsl.SOURCE_730):
+                    timing = monitor.kgsl_startup.get("timing", {})
+                    if "axi_coverage_pct" in timing:
+                        self.gpu_read_coverage.append((t, timing["axi_coverage_pct"]))
+
+        def run():
+            try:
+                monitor.collect(lambda: self.interval, emit)
+            finally:
+                with self.lock:
+                    self._gpu_collecting = False
+                    if (self.gpu_monitor is monitor and monitor.stopped.is_set()
+                            and self.running and self.gpu_selection):
+                        self._start_gpu_counters()
+
+        self._gpu_thread = threading.Thread(target=run, daemon=True)
+        self._gpu_thread.start()
+
+    def can_retry_gpu_counters(self):
+        return (self.running and not self.paused and self.replay_series is None
+                and bool(self.gpu_selection) and not self._gpu_collecting
+                and self._gpu_thread is not None and not self._gpu_thread.is_alive()
+                and not self._gpu_received)
+
+    def retry_gpu_counters(self):
+        # The previous worker must have released its producer before rediscovery.
+        with self.lock:
+            if not self.can_retry_gpu_counters():
+                return False
+            self._start_gpu_counters()
+            return True
+
+    def _join_gpu_counters(self):
+        thread = self._gpu_thread
+        if thread is not None:
+            thread.join(timeout=3)
+            if thread.is_alive():
+                return False
+            if self._gpu_thread is thread:
+                self._gpu_thread = None
+        return True
 
     def configure(self, **kw):
         """UI hot-switch: update params and clear old data (thread keeps running)."""
@@ -2029,6 +2414,23 @@ class CollectorHub:
             self.timestats_samples.clear()
             self.power_points.clear()
             self.power_note = None
+            if self.gpu_monitor:
+                self.gpu_monitor.stopped.set()
+                self.gpu_monitor = None
+            for points in self.gpu_points.values():
+                points.clear()
+            self.gpu_read_coverage.clear()
+            self.gpu_breaks.clear()
+            self.sample_breaks.clear()
+            self._device_epochs = {}
+            self.device_clock = android_sampler.DeviceClock()
+            self._frame_generation = self._frame_offset_ms = None
+            self._clock_attempted = False
+            self._thermal_fallback = {}
+            self._gpu_probe_at = self._system_retry_at = self._pid_time = 0.0
+            self._fps_job = self._network_job = None
+            self._gpu_recorded_names.clear()
+            self._gpu_received = False
             self._power_prev = None
             self._power_change = None
             self._last_charge = None
@@ -2083,38 +2485,52 @@ class CollectorHub:
             self.gpu_usage_available = None
             self._stat_prev = None
             self._core_stat_prev = {}
-            self._chip_fetched = False
+            self._chip_fetched = self._chip_minimal = False
 
     def restart(self):
         """Restart the collector thread with current params (UI start button)."""
         self.stop()
-        if self._thread is not None:
-            self._thread.join(timeout=3)
-            self._thread = None
-        if self._aux_thread is not None:
-            self._aux_thread.join(timeout=3)
-            self._aux_thread = None
-        if self._memory_thread is not None:
-            self._memory_thread.join(timeout=3)
-            self._memory_thread = None
-        if self._network_thread is not None:
-            self._network_thread.join(timeout=3)
-            self._network_thread = None
-        self.running = True
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-        self._aux_thread = threading.Thread(target=self._run_aux, daemon=True)
-        self._aux_thread.start()
-        self._memory_thread = threading.Thread(target=self._run_memory, daemon=True)
-        self._memory_thread.start()
-        self._network_thread = threading.Thread(target=self._run_network, daemon=True)
-        self._network_thread.start()
+        for name in ("_thread", "_aux_thread", "_memory_thread", "_network_thread"):
+            worker = getattr(self, name)
+            if worker is not None:
+                worker.join(timeout=3)
+                if worker.is_alive():
+                    raise ToolError("上一次采集尚未结束，请稍后重试")
+                setattr(self, name, None)
+        if not self._join_gpu_counters():
+            raise ToolError("上一次 GPU 采集仍在结束中，请稍后重试")
+        self.start()
 
     def stop(self):
-        self.running = False
+        with self.lock:
+            self.running = False
+            self._active = frozenset()
+            self._update_jobs()
+            if self.gpu_monitor:
+                self.gpu_monitor.stopped.set()
 
     def _run(self):
         try:
+            # A recording can start without FPS. Defer the auto probe until
+            # a frame chart actually needs it, even after a hot switch.
+            while self.source == "auto":
+                with self._changed:
+                    self._changed.wait_for(lambda: not self.running or self._jobs["frames"])
+                    if not self.running:
+                        return
+                    job = self._jobs["frames"]
+                try:
+                    if not self.layer and self.pkg:
+                        self.layer, _ = pick_layer(self.adb, self.serial, self.pkg)
+                    if not self._current("frames", job):
+                        continue
+                    _, rows = fetch_latency(self.adb, self.serial, self.layer)
+                except ToolError as exc:
+                    if adb_disconnected(exc):
+                        raise
+                    rows = []
+                if self._current("frames", job):
+                    self.source = "latency" if len(present_times(rows)) >= 2 else "timestats"
             if self.source == "timestats":
                 self._run_timestats()
             else:
@@ -2122,79 +2538,127 @@ class CollectorHub:
         except Exception as exc:  # noqa: BLE001
             # Never let a worker exception disappear without reaching the UI.
             self.error = "采集线程异常: %s" % exc
-            self.running = False
+            self.stop()
 
-    def _wait_sample(self, deadline, period):
-        """Wait for a sampling deadline, waking promptly on a period change."""
-        while self.running and not self.paused and self.interval == period:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return True
-            time.sleep(min(0.1, remaining))
-        return False
+    def _update_jobs(self):
+        """Called with the hub lock. Unchanged jobs keep their cadence and baselines."""
+        active = self.required if self.running and not self.paused else frozenset()
+        previous = self._active
+        self._active = active
+        now = time.time() * 1000
+        for key in previous - active:
+            self._epochs[key] = self._epochs.get(key, 0) + 1
+            self.sample_breaks.setdefault(key, []).append(now)
+        for name, keys in (("frames", {"fps"}), ("device", android_sampler.DEVICE),
+                           ("detail", android_sampler.MEMORY | android_sampler.STATUS),
+                           ("network", {"network"})):
+            request = active.intersection(keys)
+            if self._jobs.get(name) != request:
+                self._jobs[name] = request
+        if self._system_session and not (android_sampler.fields(active) or active & {"power", "current"}):
+            self._system_session.transport.stopped.set()
+        if "thermal_status" not in active:
+            self._thermal_fallback.clear()
+        self._changed.notify_all()
+
+    def set_charts(self, keys):
+        """Select actual Android inputs, including dependencies of per-frame charts."""
+        if self.replay_series is not None or self.source == "ios":
+            return
+        selected = frozenset(keys)
+        needs = android_sampler.required(selected, FRAME_METRICS)
+        with self.lock:
+            self.required = needs
+            self._update_jobs()
+        self.set_gpu_counters(selected.intersection(gpu_counters.METRICS))
+
+    @property
+    def paused(self):
+        return self._paused
+
+    @paused.setter
+    def paused(self, paused):
+        if self.running and self._thread is not None:
+            self.set_paused(paused)
+        else:
+            self._paused = bool(paused)
+
+    def set_paused(self, paused):
+        with self.lock:
+            if self._paused == bool(paused):
+                return
+            self._paused = bool(paused)
+            if self.source == "ios" or self.replay_series is not None:
+                return
+            self._update_jobs()
+            if self.paused:
+                if self.gpu_monitor:
+                    self.gpu_monitor.stopped.set()
+            elif self.running:
+                self._start_gpu_counters()
+
+    def _current(self, name, job):
+        return self.running and not self.paused and self._jobs.get(name) is job
+
+    def _scheduled(self, name, poll, idle=None):
+        """Park a disabled worker without polling the phone. Reject stale in-flight results."""
+        while self.running:
+            with self.lock:
+                job = self._jobs[name]
+            if not job:
+                if idle:
+                    idle()
+                with self._changed:
+                    self._changed.wait_for(lambda: not self.running or self._jobs[name])
+                continue
+            period = self.interval
+            delay = min(period, 1.0) if name == "frames" else period
+            deadline = time.monotonic() + delay
+            try:
+                stamp = poll(job)
+                if name == "device" and self._system_session is not None:
+                    deadline = self._system_session.next_request or deadline
+                elif stamp is not None and self.device_clock.origin is not None:
+                    # Slow Binder queries stay on their own worker. Correct
+                    # their next wake, not the time of the sample we got.
+                    phase = (stamp - self.device_clock.origin) / (1000 * delay)
+                    deadline += max(-.15, min(.15, (round(phase) - phase) * delay))
+            except (ToolError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                if self._current(name, job):
+                    if name == "network":
+                        self.network_available = False
+                        self._network_prev = None
+                    else:
+                        self.error = str(exc)
+            with self._changed:
+                while self._current(name, job) and period == self.interval:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._changed.wait(min(.2, remaining))
+
+    def _close_system(self):
+        with self.lock:
+            service, self._system_session = self._system_session, None
+        if service:
+            service.close()
 
     def _run_aux(self):
-        """Poll device metrics independently of FPS reads."""
-        deadline = time.monotonic()
-        while self.running:
-            if self.paused:
-                deadline = time.monotonic()
-                time.sleep(0.1)
-                continue
-            period = self.interval
-            try:
-                if self.collect_power:
-                    self._poll_power()
-                self._poll_cpu_gpu()
-            except ToolError as exc:
-                self.error = "设备指标采集失败: %s" % exc
-            deadline += period
-            if not self._wait_sample(deadline, period):
-                deadline = time.monotonic()
-            elif deadline < time.monotonic():
-                deadline = time.monotonic()
+        try:
+            self._scheduled("device", self._poll_device, self._close_system)
+        finally:
+            self._close_system()
 
     def _run_memory(self):
-        """Keep meminfo and thermal ADB reads off the CPU/GPU clock."""
-        deadline = time.monotonic()
-        while self.running:
-            if self.paused:
-                deadline = time.monotonic()
-                time.sleep(0.1)
-                continue
-            period = self.interval
-            try:
-                self._poll_memory_thermal()
-            except Exception as exc:  # noqa: BLE001
-                self.error = "内存/温度采集线程异常: %s" % exc
-            deadline += period
-            if not self._wait_sample(deadline, period):
-                deadline = time.monotonic()
-            elif deadline < time.monotonic():
-                deadline = time.monotonic()
+        self._scheduled("detail", self._poll_memory_thermal)
 
     def _run_network(self):
-        """Poll app UID traffic independently so netstats never stalls frame/CPU reads."""
-        deadline = time.monotonic()
-        while self.running:
-            if self.paused:
-                self._network_prev = None
-                deadline = time.monotonic()
-                time.sleep(0.1)
-                continue
-            period = self.interval
-            try:
-                self._poll_network()
-            except (ToolError, ValueError):
-                self.network_available = False
-                self._network_prev = None
-            deadline += period
-            if not self._wait_sample(deadline, period):
-                deadline = time.monotonic()
-            elif deadline < time.monotonic():
-                deadline = time.monotonic()
+        self._scheduled("network", self._poll_network)
 
-    def _poll_network(self):
+    def _poll_network(self, job):
+        if job is not self._network_job:
+            self._network_prev = None
+            self._network_job = job
         if not self.pkg:
             self.network_available = False
             self._network_prev = None
@@ -2205,84 +2669,142 @@ class CollectorHub:
             self.network_available = False
             self._network_prev = None
             return
-        counters = fetch_network_bytes(self.adb, self.serial, self._network_uid)
+        if not self._current("network", job):
+            return
+        counters = fetch_network_bytes(self.adb, self.serial, self._network_uid, self.device_clock)
+        if not self._current("network", job):
+            return
         if counters is None:
             self.network_available = False
             self._network_prev = None
             return
-        now = time.time() * 1000
+        now = counters[2] if len(counters) > 2 else time.time() * 1000
         current = (now, counters[0], counters[1])
         rates = network_rate_kib(self._network_prev, current)
         self._network_prev = current
         self.network_available = True
         if rates is not None:
             self.network_points.append((now, rates[0], rates[1], counters[0], counters[1]))
+        return now
 
     # -- latency 逐帧采集
 
     def _run_latency(self):
-        try:
-            period, _ = fetch_latency(self.adb, self.serial, self.layer)
-            if period:
-                self.refresh_ms = period / 1e6
-            deadline = time.monotonic()
-            while self.running:
-                if self.paused:
-                    deadline = time.monotonic()
-                    time.sleep(0.1)
-                    continue
-                try:
-                    self._poll_latency()
-                    self._maybe_rebind_layer()
-                    # SurfaceFlinger latency keeps a short frame ring. Poll it
-                    # at least once a second even when slower metrics are chosen.
-                    requested = self.interval
-                    period = min(requested, 1.0)
-                    deadline += period
-                    if not self._wait_sample(deadline, requested):
-                        deadline = time.monotonic()
-                    elif deadline < time.monotonic():
-                        deadline = time.monotonic()
-                except ToolError as e:
-                    self.error = str(e)
-                    break
-        except ToolError as e:
-            self.error = str(e)
+        def poll(job):
+            if self._fps_job is not job:
+                self._prepare_frame_clock()
+            if self._current("frames", job):
+                self._poll_latency(job)
+        self._scheduled("frames", poll)
 
-    def _poll_latency(self):
-        _, frames = fetch_latency(self.adb, self.serial, self.layer)
+    def _prepare_frame_clock(self):
+        clock = self.device_clock
+        if self._clock_attempted or clock.ready.is_set():
+            return
+        self._clock_attempted = True
+        if android_sampler.fields(self._active) or self._active & {"power", "current"}:
+            # The device worker is opening the shared service. Its first
+            # calibration takes place before the first scheduled sample.
+            clock.ready.wait(2)
+            return
+        # FPS alone needs only a one-time calibration, no resident worker.
+        service = android_sampler.SystemSession(self.adb, self.serial)
+        service.clock = clock
+        try:
+            service._open()
+        except (OSError, ValueError, EOFError, subprocess.SubprocessError):
+            pass  # Older/non-ARM64 phones retain the segment-local fallback.
+        finally:
+            service.close()
+
+    def _poll_latency(self, job):
+        if self.pkg and not self.layer:
+            try:
+                self.layer, _ = pick_layer(self.adb, self.serial, self.pkg)
+            except ToolError as exc:
+                if adb_disconnected(exc):
+                    raise
+                self.warning = "等待目标应用进入实际画面"
+                return
+            if not self._current("frames", job):
+                return
+        sent = self.device_clock.now()
+        period, frames = fetch_latency(self.adb, self.serial, self.layer)
+        if not self._current("frames", job):
+            return
+        if period:
+            self.refresh_ms = period / 1e6
         pts = present_times(frames, col=self.latency_col)
+        # Never blend two timestamp columns in the same recording.
+        if not pts and self.latency_col == 1 and not self.frames and self.last_present is None:
+            pts = present_times(frames, col=2)
+            if pts:
+                self.latency_col = 2
+        clock = self.device_clock
+        generation = clock.generation if clock.ready.is_set() else None
+        if self._fps_job is not job or self._frame_generation != generation:
+            if self._fps_job is job and self.frames:
+                self.sample_breaks.setdefault("fps", []).append(sent)
+            self._frame_generation = generation
+            self._fps_job = job
+            self._frame_offset_ms = None
+            self._sec_start, self._sec_count = None, 0
+            # Never import cached frames from before start, pause or re-enable.
+            self.last_present = pts[-1] if pts else None
+            self._last_layer_probe_s = 0
+            if pts:
+                return
+        if not pts or pts[-1] == self.last_present:
+            self._maybe_rebind_layer()
+            if self.last_present is not None:
+                if self._sec_start is not None:
+                    self._flush_fps_second(sent)
+            return
         wall = time.time() * 1000
-        new_pts = [t for t in pts if self.last_present is None or t > self.last_present]
-        newest = new_pts[-1] if new_pts else None
-        if newest is not None:
-            # The ring sometimes mixes old and new timestamps during an
-            # Activity/layer transition.  Only the recent ten-second tail
-            # belongs to the current live sample.
-            new_pts = [t for t in new_pts if newest - t <= 10_000_000_000]
-        if new_pts:
-            self.warning = None
-        for t in new_pts:
-            if self.last_present is None:
-                self.last_present = t
+        if self.last_present is None or pts[-1] < self.last_present:
+            self.last_present = pts[-1]
+            self._frame_offset_ms = None
+            self._sec_start, self._sec_count = None, 0
+            return
+        # An overwritten ring has no measured interval across its boundary.
+        # Resume with the earliest available pair and mark the gap in replay.
+        if self.last_present not in pts:
+            self.last_present = pts[0]
+            self._frame_offset_ms = None
+            self._sec_start, self._sec_count = None, 0
+        if self._frame_offset_ms is None:
+            # Only map the two clocks once per continuous segment. Otherwise
+            # WiFi jitter moves frames backwards at a batch boundary.
+            self._frame_offset_ms = clock.frame_offset
+            if self._frame_offset_ms is None:
+                self._frame_offset_ms = (sent + wall) / 2 - pts[-1] / 1e6
+            if self.frames:
+                self._frame_offset_ms = max(self._frame_offset_ms,
+                                            self.frames[-1][0] - self.last_present / 1e6)
+        self.warning = None
+        for t in pts:
+            if t <= self.last_present:
                 continue
-            if t > self.last_present:
-                ft = (t - self.last_present) / 1e6
-                # A wrapped/stale SurfaceFlinger ring can contain a large
-                # discontinuity.  It is not a real frame time and would
-                # poison P99/Avg FPS for the whole session.
-                if ft > 500.0:
-                    self.last_present = t
+            ft = (t - self.last_present) / 1e6
+            self.last_present = t
+            sample_wall = self._frame_offset_ms + t / 1e6
+            if self._sec_start is None:
+                if self.frames:
+                    gaps = self.sample_breaks.setdefault("fps", [])
+                    if not gaps or gaps[-1] < self.frames[-1][0]:
+                        gaps.append(sample_wall)
+                # The first pair may straddle an idle pre-recording frame.
+                if ft > 500:
                     continue
-                # --latency returns a short history ring.  Preserve the
-                # timestamps' spacing instead of assigning the whole ring to
-                # the instant at which adb happened to read it.
-                sample_wall = wall - ((newest - t) / 1e6 if newest else 0)
-                self.frames.append((sample_wall, t, ft))
-                self.last_present = t
-                self.total_frames += 1
-                self._bump_fps_second(sample_wall)
-        self._flush_fps_second(wall)
+                if clock.origin is not None:
+                    # Preserve the initial partial second's real frame
+                    # intervals, but do not report it as a full second.
+                    self._sec_start = clock.boundary(sample_wall - ft)
+            self.frames.append((sample_wall, t, ft))
+            self.total_frames += 1
+            self._flush_fps_second(sample_wall)
+            if sample_wall >= self._sec_start:
+                self._sec_count += 1
 
     def _maybe_rebind_layer(self):
         if not self.pkg:
@@ -2300,57 +2822,45 @@ class CollectorHub:
         if layer != self.layer:
             self.layer = layer
             self.last_present = None
-
-    def _bump_fps_second(self, wall_ms):
-        sec = int(wall_ms / 1000)
-        if self._sec_start is None:
-            self._sec_start = sec
-            self._sec_count = 1
-            return
-        if sec == self._sec_start:
-            self._sec_count += 1
-        else:
-            self.fps_points.append((self._sec_start * 1000, self._sec_count))
-            self._sec_start = sec
-            self._sec_count = 1
+            self._sec_start, self._sec_count = None, 0
 
     def _flush_fps_second(self, wall_ms):
-        """Close elapsed FPS buckets even when the display repeats a buffer.
-
-        A static login screen can enter panel self-refresh, causing
-        SurfaceFlinger latency timestamps to stop.  Continuous zero-valued
-        buckets accurately communicate that no new frame was presented and
-        keep the live chart moving instead of appearing frozen.
+        """Close only complete seconds. Do not count a partial first second
+        or generate synthetic FPS points across a pause or ring overrun.
         """
-        sec = int(wall_ms / 1000)
         if self._sec_start is None:
-            self._sec_start = sec
-            self._sec_count = 0
+            self._sec_start = wall_ms
             return
-        # A corrupt/stale timestamp or a long PC sleep must not enqueue an
-        # unbounded number of zero buckets on the UI thread's data path.
-        if self._sec_start < sec - 300:
-            self._sec_start = sec - 300
+        if self._sec_start < wall_ms - 300000:
+            self._sec_start += math.ceil((wall_ms - self._sec_start - 300000) / 1000) * 1000
             self._sec_count = 0
-        while self._sec_start < sec:
-            self.fps_points.append((self._sec_start * 1000, self._sec_count))
-            self._sec_start += 1
+        while self._sec_start + 1000 <= wall_ms:
+            self.fps_points.append((self._sec_start, self._sec_count))
+            self._sec_start += 1000
             self._sec_count = 0
 
     _POWER_WINDOW_S = 10.0   # dumpsys Charge counter 差分窗口（秒）
 
-    def _poll_power(self):
+    def _poll_power(self, sample=None, job=None, sample_ms=None):
         cur, vol, cap, nxt, src, battery_state = fetch_power(
             self.adb, self.serial, self._power_prev,
-            try_sysfs=not self._power_sysfs_failed)
+            try_sysfs=not self._power_sysfs_failed, sample=sample, sample_ms=sample_ms)
+        stamp = sample_ms if sample_ms is not None and src != "sysfs" else time.time() * 1000
+        if job and not self._current("device", job):
+            return
         if src not in ("sysfs", "battery-service"):
             self._power_sysfs_failed = True
         self._power_prev = nxt
         if battery_state and (battery_state["plugged"] or battery_state["status"] == 2):
-            self.power_note = "设备正在充电/外接电源，暂停放电功耗计算；拔线后自动恢复"
+            self.power_note = "外接电源 · 电池端功率不代表整机用电"
             self._power_change = None
             self._last_charge = None
             self._bs_prev = None
+            if src not in ("sysfs", "battery-service"):
+                cur = None  # No charge-counter estimates while plugged in.
+            if cur is not None or vol:
+                self.power_points.append((stamp, cur, vol, None, cap,
+                                          (src or "voltage") + "-plugged"))
             return
         self.power_note = None
         # batterystats 模型估算填补：counter 更新极慢（分钟级）时，
@@ -2360,6 +2870,8 @@ class CollectorHub:
             self._last_bs_s = now_s
             try:
                 bs_sum = fetch_bs_uid_sum(self.adb, self.serial)
+                if job and not self._current("device", job):
+                    return
                 counter_stale = (now_s - self._last_counter_s > 40.0)
                 if self._bs_prev is not None:
                     b_t, b_sum = self._bs_prev
@@ -2370,7 +2882,7 @@ class CollectorHub:
                     if dt >= 8 and d > 0 and counter_stale:
                         ma = d * 3600.0 / dt          # 累计 mAh 差分 -> 平均 mA
                         mw = ma * (vol or 0) / 1e6     # mA x uV / 1e6 = mW（vol 为 uV）
-                        self.power_points.append((now_s * 1000.0, ma * 1000.0,
+                        self.power_points.append((now_s * 1000.0, -ma * 1000.0,
                                                    vol or 0, round(mw, 2), cap,
                                                    "batterystats-estimate"))
                 self._bs_prev = (now_s, bs_sum)
@@ -2395,18 +2907,23 @@ class CollectorHub:
                     if dt >= 5:
                         if dc > 0:
                             cur_uA = dc * 3600.0 / dt
-                            mw = cur_uA * (b_vol or vol_uV) / 1e9
+                            mv = b_vol or vol_uV
+                            mw = round(cur_uA * mv / 1e9, 2) if mv else None
                             self.power_points.append(
-                                (t * 1000, cur_uA, vol_uV, round(mw, 2), cap,
-                                 "charge-counter-average"))
+                                (t * 1000, -cur_uA, vol, mw, cap, "charge-counter-average"))
                             # 仅真正出了精确点才视为 counter 有数据，暂停估算填补
                             self._last_counter_s = time.time()
                         # dc <= 0（充电/回绕）：丢弃该段基准，不计入后续放电
                 self._power_change = (t, charge, vol_uV)
             self._last_charge = charge
+            if vol and (not self.power_points or self.power_points[-1][0] < t * 1000):
+                self.power_points.append((t * 1000, None, vol, None, cap, "battery-voltage"))
             return
         if cur is None:
-            if src is None:
+            if vol:
+                self.power_points.append((stamp, None, vol, None, cap, "battery-voltage"))
+                self.power_note = "仅电压可读，未取得电流"
+            elif src is None:
                 # 设备不支持则自动关闭，不再每轮尝试。功耗是可选的
                 # 数据流：OEM 隐藏电池节点时不阻塞 FPS 采集。
                 self.collect_power = False
@@ -2414,143 +2931,330 @@ class CollectorHub:
                 self.warning = ("功耗采集不可用，已跳过；FPS/帧时间仍继续采集"
                                 "（系统限制读取电池节点）")
             return   # 首次差分只记录基线，下一轮才有电流
-        mw = abs(cur) * (vol or 0) / 1e9
+        mw = round(abs(cur) * vol / 1e9, 2) if vol else None
         source = "battery-service-current" if src == "battery-service" else "battery-current"
-        self.power_points.append((time.time() * 1000, cur, vol or 0,
-                                  round(mw, 2), cap, source))
+        self.power_points.append((stamp, cur, vol, mw, cap, source))
 
-    def _poll_cpu_gpu(self):
-        """CPU 各核频率 / CPU 使用率 / GPU 频率与使用率，与帧采集同轮执行。
+    def _resolve_pid(self):
+        # Memory and CPU workers share a validated PID. A missing proc record
+        # or meminfo clears it immediately. Recheck even on PID reuse.
+        if not self.pkg:
+            return None
+        with self._pid_lock:
+            if time.monotonic() >= self._pid_time:
+                self._latest_app_pid = fetch_app_pid(self.adb, self.serial, self.pkg)
+                self._pid_time = time.monotonic() + (10 if self._latest_app_pid else .5)
+            return self._latest_app_pid
 
-        GPU 频率与忙碌度分别标记可用性；不可用时定期重试。
-        """
+    def _read_system(self, job, flags, pid):
+        if self._system_session and self._system_session.transport.stopped.is_set():
+            self._close_system()
+        if not flags or time.monotonic() < self._system_retry_at:
+            return {}
+        minimal = not job.intersection(("gpu_usage", "gpu_freq"))
+        if not self._chip_fetched or (not minimal and self._chip_minimal):
+            info = fetch_chip_info(self.adb, self.serial, minimal=minimal)
+            if not self._current("device", job):
+                return {}
+            self.chip_info = info
+            self.cores = info.get("cores") or 8
+            self._chip_minimal = minimal
+            self._chip_fetched = True
+        if self.chip_info.get("abi") != "arm64-v8a":
+            return {}
+        with self.lock:
+            if not self._current("device", job):
+                return {}
+            if self._system_session is None:
+                self._system_session = android_sampler.SystemSession(self.adb, self.serial)
+                self._system_session.clock = self.device_clock
+            service = self._system_session
+            service.period = self.interval
         try:
-            if not self._chip_fetched:
-                self.chip_info = fetch_chip_info(self.adb, self.serial)
-                self.cores = (self.chip_info or {}).get("cores") or 8
-                self._chip_fetched = True
-            freqs, stat_next, usage, core_usage, core_next = fetch_cpu_all(
-                self.adb, self.serial, self.cores, self._stat_prev, self._core_stat_prev)
-            stat_prev = self._stat_prev
-            self._stat_prev = stat_next
-            self._core_stat_prev = core_next
-            now = time.time() * 1000
-            if freqs and any(f is not None for f in freqs):
-                self.cpu_freq_points.append((now, freqs))
-            if usage is not None:
-                self.cpu_usage_points.append((now, round(usage, 1)))
-            if any(value is not None for value in core_usage):
-                self.cpu_core_usage_points.append((now, core_usage))
-            app_next, rss_mb, threads, temp_c, app_threads = fetch_app_metrics(
-                self.adb, self.serial, self.pkg)
-            self._latest_app_pid = app_next[0] if app_next else None
-            self.app_process_available = bool(app_next)
-            self._latest_battery_temp = temp_c
-            if rss_mb is not None:
-                self.app_rss_points.append((now, rss_mb))
-            if threads is not None:
-                self.app_thread_points.append((now, threads))
-            if temp_c is not None:
-                self.battery_temp_points.append((now, temp_c))
-            total_ticks = sum(stat_next) - sum(stat_prev) if stat_prev and stat_next else 0
-            if app_next and app_next[1] is not None and self._app_cpu_prev and self._app_cpu_prev[1] is not None and total_ticks > 0:
-                prev_pid, prev_ticks = self._app_cpu_prev
-                delta = app_next[1] - prev_ticks
-                if app_next[0] == prev_pid and total_ticks > 0 and delta >= 0:
-                    pct = delta * 100.0 * self.cores / total_ticks
-                    self.app_cpu_points.append((now, round(pct, 1)))
-            self._app_cpu_prev = app_next
-            if app_next:
-                if self._thread_cpu_prev and self._thread_cpu_prev[0] == app_next[0]:
-                    thread_cpu = calculate_thread_cpu(
-                        self._thread_cpu_prev[1], app_threads, total_ticks, self.cores)
-                    if thread_cpu:
-                        self.thread_cpu_points.append((now, thread_cpu))
-                self._thread_cpu_prev = (app_next[0], app_threads)
-                if not app_threads:
-                    top_threads = fetch_top_threads(self.adb, self.serial, app_next[0])
-                    if top_threads:
-                        self.thread_cpu_points.append((now, top_threads))
-                        if threads is None:
-                            self.app_thread_points.append((now, len(top_threads)))
-            else:
-                self._thread_cpu_prev = None
-            gf, gu = fetch_gpu(self.adb, self.serial,
-                               (self.chip_info or {}).get("gpu"))
-            self.gpu_freq_available = gf is not None
-            self.gpu_usage_available = gu is not None
-            self.gpu_available = (gf is not None or gu is not None)
-            if gf is not None:
-                self.gpu_freq_points.append((now, gf))
-            if gu is not None:
-                self.gpu_usage_points.append((now, gu))
-        except ToolError as exc:
-            self.error = "CPU/GPU 采集失败: %s" % exc
+            return service.read(flags, self.cores, pid)
+        except (OSError, EOFError, ValueError, subprocess.SubprocessError) as exc:
+            if not service.transport.stopped.is_set():
+                self._system_retry_at = time.monotonic() + 60
+                write_ui_log("系统采集服务不可用，暂用 ADB 读取 %s" % exc)
+            self._close_system()
+            return {}
 
-    def _poll_memory_thermal(self):
-        try:
-            try:
-                status = fetch_device_status(self.adb, self.serial, self.cores)
-                status_t = time.time() * 1000
-                for field, points in (("thermal_status", self.thermal_status_points),
-                                      ("brightness_pct", self.brightness_points),
-                                      ("refresh_hz", self.refresh_points),
-                                      ("battery_level", self.battery_level_points)):
-                    if status[field] is not None:
-                        points.append((status_t, status[field]))
-                if any(v is not None for v in status["cpu_limits"]):
-                    self.cpu_limit_points.append((status_t, status["cpu_limits"]))
-            except ToolError:
-                pass  # status is optional; keep memory and temperatures running
+    def _poll_device(self, job):
+        # Independent epochs let a toggle discard its own old baseline without
+        # dropping a valid delta for another chart sharing this request.
+        changed = {k for k in job if self._device_epochs.get(k) != self._epochs.get(k, 0)}
+        if changed & {"power", "current", "voltage"} and not (job - changed) & {"power", "current"}:
+            self._power_prev = self._power_change = self._last_charge = self._bs_prev = None
+            self._last_bs_s = self._last_counter_s = 0.0
+            self._power_sysfs_failed = False
+            self.collect_power = self.power_requested
+        if "app_cpu" in changed:
+            self._app_cpu_prev = None
+        if "thread_cpu" in changed:
+            self._thread_cpu_prev = None
+        if "cpu_core" in changed:
+            self._core_stat_prev = {}
+        if changed & android_sampler.CPU and not (job & android_sampler.CPU) - changed:
+            self._stat_prev = None
+        self._device_epochs = {k: self._epochs.get(k, 0) for k in job}
+        flags = android_sampler.fields(job)
+        pid = self._resolve_pid() if job & android_sampler.APP else None
+        power = job & {"power", "current", "voltage"} and self.collect_power
+        txn = (battery_property_txn(self.adb, self.serial)
+               if power and job & {"current", "power"} else None)
+        battery_flags = ("J" if txn == 3 else "I") if txn else (
+            "B" if flags and (power or job & {"temperature", "battery_level"}) else "")
+        raw = self._read_system(job, flags + battery_flags, pid)
+        if not self._current("device", job):
+            return
+        if flags:
+            self._poll_cpu_gpu(job, flags, raw, pid)
+        if not self._current("device", job):
+            return
+
+        # One battery dump supplies charging state, voltage, level and temperature.
+        battery = ""
+        if power or job & {"temperature", "battery_level"}:
+            battery = raw.get("battery", "")
+            stamp = raw.get("times", {}).get("power")
+            if not battery.strip() or "voltage:" not in battery:
+                script = "dumpsys battery"
+                if txn:
+                    script += "; service call batteryproperties %d i32 2 || true" % txn
+                start = time.time() * 1000
+                battery = adb_shell(self.adb, self.serial, [script], timeout=10)
+                stamp = (start + time.time() * 1000) / 2
+            if stamp is None:
+                stamp = time.time() * 1000
+            if not self._current("device", job):
+                return
+            if power and job & {"current", "power"}:
+                self._poll_power(battery, job, stamp)
+            elif power:
+                voltage = re.search(r"(?m)^\s*voltage:\s*(\d+)", battery)
+                if voltage and int(voltage[1]) > 0:
+                    self.power_points.append((stamp, None, int(voltage[1]) * 1000,
+                                              None, None, "battery-voltage"))
+            if "battery_level" in job and self._current("device", job):
+                level = parse_device_status_output(battery)["battery_level"]
+                if level is not None:
+                    self.battery_level_points.append((stamp, level))
+        if "temperature" in job and self._current("device", job):
+            self._poll_temperatures(job, raw, battery)
+
+    def _poll_temperatures(self, job, raw, battery):
+        if "thermal" in raw:
+            thermal = parse_thermal_output(raw["thermal"])
+        else:
             if self._thermal_nodes is None:
                 self._thermal_nodes = discover_thermal_nodes(self.adb, self.serial)
             thermal = fetch_thermal(self.adb, self.serial, self._thermal_nodes)
-            battery = self._latest_battery_temp
-            if battery is None:
-                battery = thermal.get("battery")
-            if battery is not None or thermal.get("cpu") is not None or thermal.get("gpu") is not None:
-                self.thermal_points.append((time.time() * 1000, battery,
-                                            thermal.get("cpu"), thermal.get("gpu")))
-            # /proc/<pid>/stat 在部分 ROM 上对 shell 不可读；内存仍可由
-            # dumpsys meminfo 采集，不能把 CPU ticks 解析成功当作前提。
-            pid = self._latest_app_pid or fetch_app_pid(self.adb, self.serial, self.pkg)
-            self.app_process_available = bool(pid)
-            if pid:
-                mem = fetch_meminfo_summary(self.adb, self.serial, pid)
-                self.app_memory_available = mem.get("pss") is not None
-                if mem.get("pss") is not None:
-                    self.app_memory_points.append((time.time() * 1000, mem["pss"],
-                                                   mem.get("rss"), mem.get("native"),
-                                                   mem.get("graphics"), mem.get("swap_pss"),
-                                                   mem.get("vss"), mem.get("gl"),
-                                                   mem.get("unknown"), mem.get("gfx"),
-                                                   mem.get("private_dirty"), mem.get("private_clean"),
-                                                   mem.get("available_memory"), mem.get("java_heap"),
-                                                   mem.get("dalvik_heap"), mem.get("dalvik_other"),
-                                                   mem.get("stack"), mem.get("cursor"),
-                                                   mem.get("ashmem"), mem.get("other_dev")))
+        if "cpu" not in thermal or "gpu" not in thermal:
+            if "thermal_status" in self._active:
+                stamp, sensors = self._thermal_fallback.get("last", (0, {}))
+                if time.monotonic() - stamp > self.interval * 1.5:
+                    sensors = {}
             else:
-                self.app_memory_available = False
-        except ToolError as exc:
-            self.error = "内存/温度采集失败: %s" % exc
+                sensors = fetch_device_status(self.adb, self.serial, self.cores,
+                                              {"thermal_status"}).get("sensor_temps", {})
+            for key, value in sensors.items():
+                thermal.setdefault(key, value)
+        temp = parse_app_metrics_output("BATTERY\n" + battery)[3]
+        if temp is None:
+            temp = thermal.get("battery")
+        if not self._current("device", job):
+            return
+        now = raw.get("times", {}).get("thermal", time.time() * 1000)
+        if temp is not None:
+            self.battery_temp_points.append((now, temp))
+        if temp is not None or "cpu" in thermal or "gpu" in thermal:
+            row = (now, temp, thermal.get("cpu"), thermal.get("gpu"))
+            if "cpuss_0" in thermal:
+                row += (thermal["cpuss_0"],)
+            self.thermal_points.append(row)
+
+    def _poll_cpu_gpu(self, job, flags, raw, pid):
+        now = raw.get("times", {}).get("cpu", time.time() * 1000)
+        n = self.cores or 8
+        if job & (android_sampler.CPU | {"cpu_freq"}):
+            if "cpu" in raw:
+                cpu = parse_cpu_all(raw["cpu"], n, self._stat_prev, self._core_stat_prev)
+            else:
+                cpu = fetch_cpu_all(self.adb, self.serial, n, self._stat_prev,
+                                    self._core_stat_prev, fields=flags)
+            if not self._current("device", job):
+                return
+            freqs, stat_next, usage, core_usage, core_next = cpu
+            stat_prev = self._stat_prev
+            self._stat_prev, self._core_stat_prev = stat_next, core_next
+            if "cpu_freq" in job and any(f is not None for f in freqs):
+                self.cpu_freq_points.append((now, freqs))
+            if "cpu_usage" in job and usage is not None:
+                self.cpu_usage_points.append((now, round(usage, 1)))
+            if "cpu_core" in job and any(v is not None for v in core_usage):
+                self.cpu_core_usage_points.append((now, core_usage))
+            total = sum(stat_next) - sum(stat_prev) if stat_prev and stat_next else 0
+            if job & android_sampler.APP:
+                self._record_app(job, raw, pid, now, total)
+        if "cpu_limits" in job and self._current("device", job):
+            if "limits" in raw:
+                values = parse_device_status_output(raw["limits"])["cpu_limits"]
+                values.extend([None] * max(0, n - len(values)))
+            else:
+                values = fetch_device_status(self.adb, self.serial, n, {"cpu_limits"})["cpu_limits"]
+            if any(x is not None for x in values) and self._current("device", job):
+                self.cpu_limit_points.append((now, values))
+        if job & {"gpu_freq", "gpu_usage"} and self._current("device", job):
+            now = raw.get("times", {}).get("gpu", now)
+            gf, gu = parse_gpu_output(raw.get("gpu", ""))
+            # Other vendors (and some Adreno devices) only expose devfreq.
+            # Do not repeatedly probe an unavailable clock at the sampling rate.
+            need_freq = "gpu_freq" in job and gf is None
+            need_busy = "gpu_usage" in job and gu is None
+            # An empty busy/elapsed interval cannot be recovered by reading
+            # the same read-to-reset node twice in a single window.
+            if need_busy and re.search(r"/(?:gpubusy|gpu_busy)=\s*\d+\s+\d+", raw.get("gpu", "")):
+                need_busy = False
+            if (need_freq or need_busy) and (need_busy or "gpu" not in raw or
+                    time.monotonic() >= self._gpu_probe_at):
+                freq, busy = fetch_gpu(self.adb, self.serial, (self.chip_info or {}).get("gpu"),
+                                       frequency=need_freq, usage=need_busy)
+                if need_freq:
+                    gf = freq
+                if need_busy:
+                    gu = busy
+                if "gpu" in raw and freq is None and busy is None and not need_busy:
+                    self._gpu_probe_at = time.monotonic() + 30
+            if not self._current("device", job):
+                return
+            if "gpu_freq" in job:
+                self.gpu_freq_available = gf is not None
+                if gf is not None:
+                    self.gpu_freq_points.append((now, gf))
+            if "gpu_usage" in job:
+                self.gpu_usage_available = gu is not None
+                if gu is not None:
+                    self.gpu_usage_points.append((now, gu))
+            self.gpu_available = gf is not None or gu is not None
+
+    def _record_app(self, job, raw, pid, now, total):
+        if "app" in raw:
+            output = raw["app"]
+        elif pid:
+            script = ("echo APP_PID; echo %d; echo APP_STAT; cat /proc/%d/stat 2>/dev/null; "
+                      "echo APP_STATUS; grep -E '^(VmRSS|Threads):' /proc/%d/status 2>/dev/null; "
+                      % (pid, pid, pid))
+            if "thread_cpu" in job:
+                script += "echo APP_THREADS; cat /proc/%d/task/*/stat 2>/dev/null; " % pid
+            output = adb_shell(self.adb, self.serial, [script + "true"], timeout=10)
+        else:
+            output = ""
+        ticks, rss, count, _, threads = parse_app_metrics_output(
+            output, compact="app" in raw, include_start=True)
+        top = None
+        if ticks and "thread_cpu" in job and not threads:
+            top = fetch_top_threads(self.adb, self.serial, ticks[0])
+        if not self._current("device", job):
+            return
+        self.app_process_available = bool(ticks)
+        if not ticks:
+            self._pid_time = 0
+            self._app_cpu_prev = self._thread_cpu_prev = None
+            return
+        if rss is not None:
+            self.app_rss_points.append((now, rss))
+        if count is not None:
+            self.app_thread_points.append((now, count))
+        if "app_cpu" in job:
+            prev = self._app_cpu_prev
+            if (ticks[1] is not None and prev and prev[0] == ticks[0]
+                    and prev[2:] == ticks[2:] and total > 0):
+                delta = ticks[1] - prev[1]
+                if delta >= 0:
+                    self.app_cpu_points.append((now, round(delta * 100.0 * self.cores / total, 1)))
+            if prev and prev[0] == ticks[0] and prev[2:] != ticks[2:]:
+                self._pid_time = 0
+            self._app_cpu_prev = ticks if ticks[1] is not None else None
+        if "thread_cpu" in job:
+            old = self._thread_cpu_prev
+            if threads and old and old[0] == ticks[0]:
+                top = calculate_thread_cpu(old[1], threads, total, self.cores)
+            self._thread_cpu_prev = (ticks[0], threads)
+            if top:
+                self.thread_cpu_points.append((now, top))
+                if count is None:
+                    self.app_thread_points.append((now, len(top)))
+
+    def _poll_memory_thermal(self, job):
+        pid = self._resolve_pid() if job & android_sampler.MEMORY else None
+        if not self._current("detail", job):
+            return
+        # A single request for all selected slow Binder services. Keep the
+        # work off the frame and current threads but use the shared clock.
+        script = device_status_script(job, self.cores)
+        if pid:
+            if job & {"memory", "memory_detail"}:
+                script += "dumpsys meminfo %d; " % pid
+            if "memory" in job:
+                script += DEVICE_MEMORY_QUERY
+                # Read both from the same process and the same ADB request.
+                script += "grep -E '^(VmSize|VmSwap):' /proc/%d/status 2>/dev/null; " % pid
+            elif "vss" in job:
+                script += "grep '^VmSize:' /proc/%d/status 2>/dev/null; " % pid
+        if not script:
+            self.app_memory_available = False
+            return
+        start = self.device_clock.now()
+        out = adb_shell(self.adb, self.serial, [script + android_sampler.UPTIME + "true"], timeout=15)
+        now = android_sampler.shell_time(out, self.device_clock, start, self.device_clock.now())
+        if not self._current("detail", job):
+            return
+        if job & android_sampler.STATUS:
+            status = parse_device_status_output(out)
+            if "thermal_status" in job:
+                self._thermal_fallback["last"] = (time.monotonic(), status.get("sensor_temps", {}))
+            for key, field, points in (("thermal_status", "thermal_status", self.thermal_status_points),
+                                       ("brightness", "brightness_pct", self.brightness_points),
+                                       ("refresh_rate", "refresh_hz", self.refresh_points)):
+                if key in job and status[field] is not None:
+                    points.append((now, status[field]))
+        if job & android_sampler.MEMORY:
+            mem = parse_meminfo_summary(out)
+            self.app_memory_available = mem.get("pss") is not None or mem.get("vss") is not None
+            if not self.app_memory_available:
+                self._pid_time = 0
+                return
+            fields = ("pss", "rss", "native", "graphics", "swap_pss", "vss", "gl", "unknown",
+                      "gfx", "private_dirty", "private_clean", "available_memory", "java_heap",
+                      "dalvik_heap", "dalvik_other", "stack", "cursor", "ashmem", "other_dev", "vm_swap",
+                      "android_avail")
+            self.app_memory_points.append((now,) + tuple(mem.get(k) for k in fields))
+        return now
 
     # -- timestats 周期聚合
 
     def _run_timestats(self):
-        # Clear once per selected sampling window.
+        # Only disable TimeStats if this worker has actually enabled it.
+        enabled = False
         try:
-            deadline = time.monotonic()
             while self.running:
-                if not self.paused:
+                with self.lock:
+                    job = self._jobs["frames"]
+                if job:
                     try:
                         timestats(self.adb, self.serial, "-clear", "-enable")
+                        enabled = True
                         sample_start = time.time()
                         period = self.interval
-                        deadline += period
-                        if not self._wait_sample(deadline, period):
-                            deadline = time.monotonic()
+                        with self._changed:
+                            self._changed.wait_for(
+                                lambda: not self._current("frames", job) or period != self.interval,
+                                timeout=period)
+                        if not self._current("frames", job) or period != self.interval:
                             continue
                         out = timestats(self.adb, self.serial, "-dump")
+                        if not self._current("frames", job):
+                            continue
                         layers = parse_timestats(out)
                         key = self.layer or ""
                         if key not in layers and self.pkg:
@@ -2573,19 +3277,21 @@ class CollectorHub:
                         else:
                             self.warning = ("未找到目标图层的统计数据；"
                                             "请确认应用正在前台渲染")
-                        if deadline < time.monotonic():
-                            deadline = time.monotonic()
                     except ToolError as e:
                         self.error = str(e)
                         break
                 else:
-                    deadline = time.monotonic()
-                    time.sleep(0.1)
+                    if enabled:
+                        timestats(self.adb, self.serial, "-disable")
+                        enabled = False
+                    with self._changed:
+                        self._changed.wait_for(lambda: not self.running or self._jobs["frames"])
         finally:
-            try:
-                timestats(self.adb, self.serial, "-disable")
-            except ToolError:
-                pass
+            if enabled:
+                try:
+                    timestats(self.adb, self.serial, "-disable")
+                except ToolError:
+                    pass
 
     # -- 窗口切片与快照（内部保留全量数据，快照时按窗口切）
 
@@ -2600,9 +3306,29 @@ class CollectorHub:
         return out
 
     def snapshot(self, all_data=False):
-        """组装 /api/data 响应。all_data=True 返回全量（回放/显示全部）。"""
-        if self.replay_series is not None:
-            return self._replay_snapshot(all_data)
+        """Use the same FPS windows for the live view, session files and CSV."""
+        recorded = self.replay_series
+        if recorded is None:
+            snap = self._live_snapshot(all_data)
+        else:
+            snap = self._replay_snapshot(all_data)
+        # A saved selection may exclude the FPS timestamp of its first or last sample.
+        # Keep recorded results intact and derive only missing series in older files.
+        if recorded is None or any(key not in recorded for key in FRAME_METRICS):
+            source = snap["meta"].get("source", snap["source"])
+            interval = snap["meta"].get("interval") or self.interval
+            for key, rows in per_frame_series(snap["series"], source, interval,
+                                              snap["meta"].get("device_clock")).items():
+                if recorded is None or key not in recorded:
+                    snap["series"][key] = rows
+        if snap["meta"].get("platform") != "ios" and self.source != "ios":
+            first, last = series_bounds_ms(snap["series"])
+            if first is not None:
+                snap["t0"] = first
+                snap["elapsed_s"] = round((last - first) / 1000, 2)
+        return snap
+
+    def _live_snapshot(self, all_data):
         with self.lock:
             cutoff = (time.time() * 1000 - self.window_s * 1000) if not all_data else 0
             frames = self._slice(self.frames, cutoff, all_data)
@@ -2622,7 +3348,7 @@ class CollectorHub:
                 elapsed = max(0.0, ((fps_ts[-1] if fps_ts else time.time() * 1000)
                                      - self.started_at * 1000) / 1000.0)
             else:
-                stats = summarize(ft, elapsed, self.refresh_ms, fps_v)
+                stats = summarize_latency(ft, self.refresh_ms, fps_ts, fps_v)
             # 当前 FPS：latency 用最近 1 秒实际呈现帧数（滚动窗口），
             # timestats 用最新一次 dump 的 avg FPS 聚合点。
             if self.source in ("timestats", "ios"):
@@ -2635,7 +3361,7 @@ class CollectorHub:
                 "meta": {"pkg": self.pkg, "layer": self.layer,
                          "platform": getattr(self, "platform", "android"),
                          "interval": self.interval, "window_s": self.window_s,
-                         "refresh_ms": self.refresh_ms},
+                         "refresh_ms": self.refresh_ms, "device_clock": self.device_clock.metadata()},
                 "running": self.running,
                 "paused": self.paused,
                 "error": self.error,
@@ -2651,6 +3377,18 @@ class CollectorHub:
                 "app_memory_available": self.app_memory_available,
                 "network_available": self.network_available,
                 "power_note": self.power_note,
+                "gpu_counter_names": {**self._gpu_recorded_names,
+                                      **(self.gpu_monitor.names if self.gpu_monitor else {})},
+                "gpu_counter_note": (self.gpu_monitor.note
+                                     if self.gpu_monitor and self.gpu_selection else None),
+                "gpu_collecting": self._gpu_collecting,
+                "gpu_breaks": {key: times[:] for key, times in self.gpu_breaks.items()},
+                "sample_breaks": {key: times[:] for key, times in self.sample_breaks.items()},
+                "frame_column": self.latency_col if self.source == "latency" else None,
+                "required": sorted(self.required) if self.source != "ios" else None,
+                "kgsl_startup": getattr(self.gpu_monitor, "kgsl_startup", {}).copy(),
+                "gpu_counter_source": ("local_feed" if self.gpu_feed_path else
+                                       getattr(self.gpu_monitor, "source", None)),
                 "series": {
                     "t": [f[0] for f in frames],
                     "ft": ft,
@@ -2675,6 +3413,10 @@ class CollectorHub:
                     "cpu_limits": [list(x) for x in self._slice(self.cpu_limit_points, cutoff, all_data)],
                     "gpu_freq": [list(x) for x in self._slice(self.gpu_freq_points, cutoff, all_data)],
                     "gpu_usage": [list(x) for x in self._slice(self.gpu_usage_points, cutoff, all_data)],
+                    **{key: [list(x) for x in self._slice(points, cutoff, all_data)]
+                       for key, points in self.gpu_points.items()},
+                    gpu_counters.kgsl.READ_COVERAGE: [
+                        list(x) for x in self._slice(self.gpu_read_coverage, cutoff, all_data)],
                     "network": [list(x) for x in self._slice(self.network_points, cutoff, all_data)],
                 },
                 "stats": stats,
@@ -2700,7 +3442,7 @@ class CollectorHub:
         thermal = s.get("thermal", [])
         status_series = {key: s.get(key, []) for key in
                          ("thermal_status", "brightness", "refresh_rate",
-                          "battery_level", "cpu_limits")}
+                          "battery_level", "cpu_limits") + EXTRA_METRICS}
         gpu_freq = s.get("gpu_freq", [])
         gpu_usage = s.get("gpu_usage", [])
         network = s.get("network", [])
@@ -2740,6 +3482,12 @@ class CollectorHub:
             network = [p for p in network if p[0] >= cutoff]
             ts_samples = [p for p in ts_samples if p[0] >= cutoff]
         timeline = t_ms or fps_ts
+        if not timeline:
+            counters = [seq for seq in (power, cpu_freq, cpu_core_usage, cpu_usage, app_cpu,
+                         app_rss, app_threads, app_memory, thread_cpu, battery_temp, thermal,
+                         gpu_freq, gpu_usage, network, *status_series.values()) if seq]
+            if counters:
+                timeline = [min(seq[0][0] for seq in counters), max(seq[-1][0] for seq in counters)]
         t0 = timeline[0] if timeline else 0
         elapsed = (timeline[-1] - t0) / 1000 if len(timeline) >= 2 else 0.0
         if self.replay_meta.get("source") == "ios":
@@ -2748,6 +3496,9 @@ class CollectorHub:
             stats = summarize_timestats(ts_samples,
                                         self.replay_meta.get("refresh_ms") or REFRESH_MS_DEFAULT,
                                         fps_v)
+        elif self.replay_meta.get("frame_column"):
+            stats = summarize_latency(ft, self.replay_meta.get("refresh_ms") or REFRESH_MS_DEFAULT,
+                                      fps_ts, fps_v)
         else:
             stats = summarize(ft, elapsed,
                               self.replay_meta.get("refresh_ms") or REFRESH_MS_DEFAULT,
@@ -2770,6 +3521,14 @@ class CollectorHub:
             "app_memory_available": self.replay_meta.get("app_memory_available"),
             "network_available": self.replay_meta.get("network_available"),
             "power_note": self.replay_meta.get("power_note"),
+            "gpu_counter_names": {k: v for k, v in (self.replay_meta.get("gpu_counter_names") or {}).items()
+                                  if k in gpu_counters.METRICS},
+            "gpu_counter_note": self.replay_meta.get("gpu_counter_note"),
+            "gpu_breaks": self.replay_meta.get("gpu_breaks") or {},
+            "sample_breaks": self.replay_meta.get("sample_breaks") or {},
+            "frame_column": self.replay_meta.get("frame_column"),
+            "kgsl_startup": self.replay_meta.get("kgsl_startup", {}),
+            "gpu_counter_source": self.replay_meta.get("gpu_counter_source"),
             "series": {
                 "t": t_ms,
                 "ft": ft,
@@ -3148,8 +3907,7 @@ class IOSCollectorHub(CollectorHub):
             elif kind == "battery":
                 voltage_mv = float(values["voltage_mv"])
                 charging = values.get("charging") is True
-                power_mw = (0.0 if charging else
-                            abs(value) * voltage_mv / 1000.0)
+                power_mw = None if charging else round(abs(value) * voltage_mv / 1000.0, 2)
                 try:
                     capacity = float(values.get("capacity"))
                 except (TypeError, ValueError):
@@ -3157,7 +3915,7 @@ class IOSCollectorHub(CollectorHub):
                 source = "ios-battery-charging" if charging else "ios-battery-current"
                 self.power_points.append((t_ms, round(value * 1000.0),
                                           round(voltage_mv * 1000.0),
-                                          round(power_mw, 2), capacity, source))
+                                          power_mw, capacity, source))
                 self.power_note = None
                 if capacity is not None and 0 <= capacity <= 100:
                     self.battery_level_points.append((t_ms, round(capacity, 1)))
@@ -3175,14 +3933,7 @@ class IOSCollectorHub(CollectorHub):
 
 # ---------------------------------------------------------------- 旧版 HTTP UI 兼容代码（默认入口已改为原生桌面 UI）
 
-if getattr(sys, "frozen", False):
-    _app_dir = os.path.dirname(os.path.abspath(sys.executable))
-    _source_dir = os.path.dirname(_app_dir)
-    if (os.path.basename(_app_dir).lower() == "dist" and
-            os.path.isfile(os.path.join(_source_dir, "myperfdog_config.json"))):
-        _app_dir = _source_dir
-else:
-    _app_dir = os.path.join(LOCAL_DATA_DIR, "data")
+_app_dir = program_dir()
 UI_LOG_PATH = os.path.join(_app_dir, "ui_error.log")
 CONFIG_PATH = os.path.join(_app_dir, "myperfdog_config.json")
 LEGACY_CONFIG_PATH = os.path.join(_app_dir, "fps_config.json")
@@ -3208,7 +3959,11 @@ def load_config():
 
 
 def save_config(cfg):
+    if (cfg.get("data_dir") and
+            os.path.normcase(session_directory(cfg)) == os.path.normcase(session_directory({}))):
+        cfg = dict(cfg, data_dir="sessions")
     try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         return True
@@ -3391,8 +4146,8 @@ def serve_ui(hub, port, echarts_path, save_path=None, open_browser=True):
                 save_config(payload)
                 self._send(200, b'{"ok":true}', "application/json; charset=utf-8")
             elif path == "/api/save":
-                target = save_path or default_session_path(hub.pkg, hub.layer)
                 try:
+                    target = save_path or new_session_path(session_directory(load_config()), hub.pkg, hub.layer)
                     meta = {"device": hub.serial, "pkg": hub.pkg, "layer": hub.layer,
                             "source": hub.source, "interval": hub.interval,
                             "window_s": hub.window_s, "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
@@ -3404,9 +4159,11 @@ def serve_ui(hub, port, echarts_path, save_path=None, open_browser=True):
                     for _key in ("cpu_freq", "cpu_core_usage", "cpu_usage", "app_cpu", "app_rss",
                                  "app_threads", "app_memory", "thread_cpu", "ue_threads",
                                  "battery_temp", "thermal",
-                                 "gpu_freq", "gpu_usage"):
+                                 "gpu_freq", "gpu_usage") + EXTRA_METRICS:
                         if snap["series"].get(_key):
                             series[_key] = snap["series"][_key]
+                    meta.update({key: snap[key] for key in ("gpu_counter_names", "gpu_counter_note",
+                                                            "gpu_counter_source", "kgsl_startup", "gpu_breaks", "sample_breaks", "frame_column")})
                     save_session(target, meta, series)
                     self._send(200, json.dumps({"ok": True, "path": target}).encode("utf-8"),
                                "application/json; charset=utf-8")
@@ -3460,6 +4217,7 @@ def export_csv(hub, tags=None, interval_marks=None):
                "interval_start_ms", "interval_end_ms", "interval_color",
                "selected_interval_note", "selected_interval_start_ms",
                "selected_interval_end_ms"]
+    columns += ["battery_power_mw"] + list(EXTRA_METRICS)
     columns += ["cpu%d_mhz" % i for i in range(max_cores)]
     columns += ["cpu%d_usage_pct" % i for i in range(max_cores)]
     columns += ["cpu%d_limit_mhz" % i for i in range(max_cores)]
@@ -3467,6 +4225,8 @@ def export_csv(hub, tags=None, interval_marks=None):
                          for sample in (row[1] if len(row) > 1 else [])})
     for tid in thread_ids:
         columns.extend(("thread_%d_name" % tid, "thread_%d_cpu_pct" % tid))
+    if not ios:
+        columns.extend(("app_vm_swap_mb", "android_avail_mem_mb", "cpuss_0_temp_c"))
     rows = {}
     def put(t, key, value):
         rows.setdefault(float(t), {})[key] = value
@@ -3481,6 +4241,10 @@ def export_csv(hub, tags=None, interval_marks=None):
                                   point[1:5]):
                 put(point[0], key, value)
             put(point[0], "power_source", point[5] if len(point) >= 6 else "unknown")
+            put(point[0], "battery_power_mw", battery_power_mw(point))
+    for key in EXTRA_METRICS:
+        for t, value in s.get(key, []):
+            put(t, key, value)
     for series_key, csv_key in (("cpu_usage", "cpu_total_pct"),
                                 ("app_cpu", app_cpu_column),
                                 ("app_rss", "app_rss_mb"),
@@ -3513,7 +4277,8 @@ def export_csv(hub, tags=None, interval_marks=None):
                                      "device_available_memory_mb", "app_java_heap_mb",
                                      "app_dalvik_heap_pss_mb", "app_dalvik_other_pss_mb",
                                      "app_stack_pss_mb", "app_cursor_pss_mb",
-                                     "app_ashmem_pss_mb", "app_other_dev_pss_mb"), start=1):
+                                     "app_ashmem_pss_mb", "app_other_dev_pss_mb",
+                                     "app_vm_swap_mb", "android_avail_mem_mb"), start=1):
             if index < len(row) and row[index] is not None:
                 put(row[0], key, row[index])
     for row in s.get("network", []):
@@ -3522,7 +4287,7 @@ def export_csv(hub, tags=None, interval_marks=None):
             if index < len(row) and row[index] is not None:
                 put(row[0], key, row[index])
     for row in s.get("thermal", []):
-        for index, key in enumerate(("battery_temp_c", "cpu_temp_c", "gpu_temp_c"), start=1):
+        for index, key in enumerate(("battery_temp_c", "cpu_temp_c", "gpu_temp_c", "cpuss_0_temp_c"), start=1):
             if index < len(row) and row[index] is not None:
                 put(row[0], key, row[index])
     for row in s.get("ue_threads", []):
@@ -3571,11 +4336,13 @@ def export_csv(hub, tags=None, interval_marks=None):
 def summarize_interval_series(series, t0, t1):
     """对选中区间内的辅助指标按真实采样点计算平均、最小、最大。"""
     result = {}
-    for key in ("cpu_usage", "app_cpu", "gpu_freq", "gpu_usage",
-                "battery_temp", "app_rss", "app_threads", "power",
-                "thermal_status", "brightness", "refresh_rate", "battery_level"):
+    data = dict(series)
+    data["battery_power_mw"] = [(row[0], battery_power_mw(row)) for row in series.get("power", [])]
+    for key in ("cpu_usage", "app_cpu", "gpu_freq", "gpu_usage", "battery_power_mw",
+                "battery_temp", "app_rss", "app_threads", "power", "thermal_status",
+                "brightness", "refresh_rate", "battery_level") + EXTRA_METRICS:
         value_index = 3 if key == "power" else 1
-        values = [float(row[value_index]) for row in series.get(key, [])
+        values = [float(row[value_index]) for row in data.get(key, [])
                   if len(row) > value_index and t0 <= row[0] <= t1
                   and row[value_index] is not None]
         if values:
@@ -3588,11 +4355,12 @@ def summarize_interval_series(series, t0, t1):
                                                 "device_available_memory", "app_java_heap",
                                                 "app_dalvik_heap", "app_dalvik_other",
                                                 "app_stack", "app_cursor", "app_ashmem",
-                                                "app_other_dev")),
+                                                "app_other_dev", "app_vm_swap", "android_avail_mem")),
+                              ("power", ("current_ua", "voltage_uv")),
                               ("network", ("network_rx", "network_tx")),
                               ("ue_threads", ("ue_game", "ue_render", "ue_rhi",
                                               "ue_async", "ue_taskgraph")),
-                              ("thermal", ("temp_battery", "temp_cpu", "temp_gpu"))):
+                              ("thermal", ("temp_battery", "temp_cpu", "temp_gpu", "temp_cpuss_0"))):
         for index, name in enumerate(names, start=1):
             values = [float(row[index]) for row in series.get(series_key, [])
                       if len(row) > index and t0 <= row[0] <= t1 and row[index] is not None]
@@ -3677,11 +4445,12 @@ class NativeChart(object):
         self.unavailable = False        # 数据源不可用（如 GPU 被 SELinux 限制）
         self.hint = None                # 数据源状态提示（如功耗等待电池计更新）
         self.suppress_current = False    # 数据已过期/暂停时不显示为实时值
+        self.sample_coverage = {}        # 硬件计数不连续时，按时间戳标记有效时长
+        self.sample_breaks = ()          # 切换采集事件后，第一点从新一段开始
         self._hover_x = None
         self.t = []
         self.values = []
-        self.series2 = None
-        self.series3 = None    # 第三数据列（功耗图电压 mV）
+        self.empty_text = None
         self.multi_values = None
         self.selected_range = None
         self.selection_extra = []
@@ -3712,12 +4481,10 @@ class NativeChart(object):
             self.canvas.bind("<B1-Motion>", self._motion)
             self.canvas.bind("<ButtonRelease-1>", self._release)
 
-    def set_data(self, t, values, refresh_ms=REFRESH_MS_DEFAULT, series2=None, series3=None):
+    def set_data(self, t, values, refresh_ms=REFRESH_MS_DEFAULT):
         self.t = list(t or [])
         self.values = list(values or [])
         self.refresh_ms = refresh_ms or REFRESH_MS_DEFAULT
-        self.series2 = series2
-        self.series3 = series3
         self.multi_values = None
         self.redraw()
 
@@ -3725,7 +4492,6 @@ class NativeChart(object):
         """多系列数据：series_list 为 list[list]，与 __init__ 的 multi 标签一一对应。"""
         self.t = list(t or [])
         self.values = []
-        self.series2 = None
         self.multi_values = [list(col or []) for col in (series_list or [])]
         self.refresh_ms = refresh_ms or REFRESH_MS_DEFAULT
         self.redraw()
@@ -3754,6 +4520,8 @@ class NativeChart(object):
         if value is None:
             return "--"
         unit = self._short_unit()
+        if 0 < abs(value) < (1 if unit == "MB/s" else 0.1):
+            return "%.3g%s" % (value, unit)
         digits = 0 if unit == "MHz" or self.title == "FPS" else 1
         return ("%%.%df%%s" % digits) % (float(value), unit)
 
@@ -3787,10 +4555,7 @@ class NativeChart(object):
                 name = self.multi[index][0] if index < len(self.multi) else "系列%d" % (index + 1)
                 add(name, values, unit)
         else:
-            add(self.title if self.title != "功耗 / 电流" else "功耗", self.values, unit)
-            if self.title == "功耗 / 电流":
-                add("电流", self.series2 or [], "mA")
-                add("电压", self.series3 or [], "mV")
+            add(self.title, self.values, unit)
         return lines + list(self.selection_extra)
 
     def _draw_selection_overlay(self, canvas, left, top, right, bottom, xlo, xhi):
@@ -3827,6 +4592,18 @@ class NativeChart(object):
             return points
         step = float(len(points) - 1) / float(limit - 1)
         return [points[int(round(i * step))] for i in range(limit)]
+
+    @staticmethod
+    def _segments(points, gaps):
+        """Never draw through a missing measurement, even after downsampling."""
+        start = 0
+        for t in gaps:
+            end = bisect_left(points, (t,), start)
+            if end > start:
+                yield points[start:end]
+                start = end
+        if start < len(points):
+            yield points[start:] if start else points
 
     def _view_range(self):
         """返回可视时间范围 (xlo, xhi)，未交互时跟随默认窗口/全量。"""
@@ -3992,27 +4769,14 @@ class NativeChart(object):
             # 右上角实时当前值（最新一个数据点）
             _lv = self.values[-1]
             if _lv is not None:
-                if self.title == "功耗 / 电流":
-                    _ma = 0.0
-                    if self.series2 and len(self.series2) > len(self.values) - 1:
-                        _last2 = self.series2[len(self.values) - 1]
-                        if _last2 is not None:
-                            _ma = float(_last2)
-                    _mv = 0.0
-                    if self.series3 and len(self.series3) > len(self.values) - 1:
-                        _last3 = self.series3[len(self.values) - 1]
-                        if _last3 is not None:
-                            _mv = float(_last3)
-                    _cur = "%.0fmW · %.0fmA · %.0fmV" % (float(_lv), _ma, _mv)
-                else:
-                    _cur = self._format_chart_value(_lv)
+                _cur = self._format_chart_value(_lv)
                 c.create_text(right, 8, anchor="ne", text=_cur,
                               fill=self.color, font=CHART_VALUE_FONT)
         if not self.values or not self.t:
             xlo, xhi = self._view_range()
             self._sync_scrollbar(xlo or 0, xhi or 0)
-            empty_text = ("数据不可用（系统权限限制）" if self.unavailable
-                          else "暂无数据，开始采集后显示")
+            empty_text = self.empty_text or ("数据不可用（系统权限限制）" if self.unavailable
+                                             else "暂无数据，开始采集后显示")
             c.create_text((left + right) / 2, (top + bottom) / 2,
                           text=empty_text, fill="#687281",
                           font=("Segoe UI", 10))
@@ -4052,8 +4816,6 @@ class NativeChart(object):
             ymax = min(max(ymax, 5.0), 60.0)   # Y 轴封顶 60（60FPS 游戏曲线更清晰）
         elif self.title == "FrameTime":
             ymax = min(max(ymax, 50.0), 250.0)
-        elif self.title == "功耗 / 电流":
-            ymax = max(ymax, 5000.0)   # mW 固定合理上限（PerfDog 风格刻度）
 
         # Grid and labels.
         for i in range(5):
@@ -4079,15 +4841,20 @@ class NativeChart(object):
         # One pixel per sample is plenty for a monitoring chart and keeps the
         # Tk canvas responsive even after a long session.
         draw_points = self._downsample(points, max(40, int(right - left)))
-        coords = []
-        for x, yv in draw_points:
-            coords.extend((self._x_for(x, xlo, xhi, left, right),
-                           self._value_for(float(yv), ymin, ymax, top, bottom)))
-        if len(coords) >= 4:
-            c.create_line(*coords, fill=self.color, width=2, smooth=False)
-        elif len(coords) == 2:
-            c.create_oval(coords[0] - 2, coords[1] - 2, coords[0] + 2, coords[1] + 2,
-                          fill=self.color, outline="")
+        gaps = [t for t, pct in self.sample_coverage.items()
+                if xlo <= t <= xhi and pct < gpu_counters.kgsl.MIN_AXI_COVERAGE_PCT]
+        gaps.extend(t for t in self.sample_breaks if xlo <= t <= xhi)
+        gaps.sort()
+        for segment in self._segments(draw_points, gaps):
+            coords = []
+            for x, yv in segment:
+                coords.extend((self._x_for(x, xlo, xhi, left, right),
+                               self._value_for(float(yv), ymin, ymax, top, bottom)))
+            if len(coords) >= 4:
+                c.create_line(*coords, fill=self.color, width=2, smooth=False)
+            elif len(coords) == 2:
+                c.create_oval(coords[0] - 2, coords[1] - 2, coords[0] + 2, coords[1] + 2,
+                              fill=self.color, outline="")
         # 采样点：密度自适应（总点数 ≤ 320，慢速采样时每个采样点清晰可见）
         pts_step = max(1, len(draw_points) // 320)
         for i in range(0, len(draw_points), pts_step):
@@ -4095,42 +4862,12 @@ class NativeChart(object):
             px = self._x_for(xp, xlo, xhi, left, right)
             py = self._value_for(float(yv), ymin, ymax, top, bottom)
             c.create_oval(px - 1.6, py - 1.6, px + 1.6, py + 1.6, fill=self.color, outline="")
-        # 功耗全 0（满电插电无电流信号）时给出原因提示
-        if (self.title == "功耗 / 电流" and max(numeric) < 1.0 and
-                "充电" not in (self.hint or "")):
-            c.create_text((left + right) / 2, (top + bottom) / 2,
-                          text="无有效功耗信号（满电插电时电流为 0）", fill="#8a94a3",
-                          font=("Segoe UI", 9))
-        # 功耗/电流第二轴（mA）
-        if self.series2 and self.title == "功耗 / 电流":
-            second = [(self.t[i], self.series2[i]) for i in range(min(len(self.t), len(self.series2)))
-                      if self.t[i] is not None and xlo <= self.t[i] <= xhi]
-            if second:
-                svals = [float(p[1]) for p in second]
-                slo, shi = min(0.0, min(svals)), max(svals)
-                if shi <= slo:
-                    shi = slo + 1.0
-                coords2 = []
-                for x, yv in self._downsample(second, max(40, int(right - left))):
-                    coords2.extend((self._x_for(x, xlo, xhi, left, right),
-                                    self._value_for(float(yv), slo, shi, top, bottom)))
-                if len(coords2) >= 4:
-                    c.create_line(*coords2, fill="#4e8cff", width=1.5, dash=(4, 2))
-                c.create_text(right, top - 1, anchor="ne", text="电流 mA",
-                              fill="#4e8cff", font=("Segoe UI", 8))
-        # 功耗/电流电压曲线（mV，画在主轴上，左上角图例）
-        if self.series3 and self.title == "功耗 / 电流":
-            third = [(self.t[i], self.series3[i]) for i in range(min(len(self.t), len(self.series3)))
-                     if self.t[i] is not None and xlo <= self.t[i] <= xhi]
-            if third:
-                coords3 = []
-                for x, yv in self._downsample(third, max(40, int(right - left))):
-                    coords3.extend((self._x_for(x, xlo, xhi, left, right),
-                                    self._value_for(float(yv), ymin, ymax, top, bottom)))
-                if len(coords3) >= 4:
-                    c.create_line(*coords3, fill="#c68bff", width=1.2)
-                c.create_text(left, top - 1, anchor="nw", text="电压 mV",
-                              fill="#c68bff", font=("Segoe UI", 8))
+        if self.sample_coverage:
+            for xp, yv in draw_points:
+                if xp in self.sample_coverage:
+                    px = self._x_for(xp, xlo, xhi, left, right)
+                    py = self._value_for(float(yv), ymin, ymax, top, bottom)
+                    c.create_oval(px - 3, py - 3, px + 3, py + 3, outline="#e8b23a", width=2)
         # 标签：竖虚线 + 顶部文字（可视范围内）
         if self.tags:
             for t_tag, text in self.tags:
@@ -4145,20 +4882,17 @@ class NativeChart(object):
             h_t = xlo + (hx - left) / float(max(1, right - left)) * (xhi - xlo)
             hit = min(points, key=lambda p: abs(p[0] - h_t))
             c.create_line(hx, top, hx, bottom, fill="#9fb0c3", dash=(2, 2))
-            c.create_oval(hx - 3, self._value_for(float(hit[1]), ymin, ymax, top, bottom) - 3,
-                          hx + 3, self._value_for(float(hit[1]), ymin, ymax, top, bottom) + 3,
-                          fill=self.color, outline="#ffffff")
-            tip = "%+.1fs  %s" % (max(0.0, (hit[0] - origin) / 1000.0),
-                                    self._format_chart_value(hit[1]))
-            if self.title == "功耗 / 电流":
-                i2 = next((i for i in range(min(len(self.t), len(self.series2 or [])))
-                           if self.t[i] == hit[0]), None)
-                if i2 is not None:
-                    _ma = float(self.series2[i2]) if i2 < len(self.series2 or []) else 0.0
-                    _mv = (float(self.series3[i2]) if self.series3 and i2 < len(self.series3) else 0.0)
-                    tip = "%+.1fs  %.0fmA · %.0fmV · %.1fmW" % (
-                        max(0.0, (hit[0] - origin) / 1000.0), _ma, _mv, float(hit[1]))
-            tip_w = 8 + len(tip) * 7
+            gap = min(gaps, key=lambda t: abs(t - h_t), default=None)
+            if gap is not None and abs(gap - h_t) < abs(hit[0] - h_t):
+                hit_t, label = gap, "无有效读数"
+            else:
+                hit_t, label = hit[0], self._format_chart_value(hit[1])
+                hy = self._value_for(float(hit[1]), ymin, ymax, top, bottom)
+                c.create_oval(hx - 3, hy - 3, hx + 3, hy + 3, fill=self.color, outline="#ffffff")
+            tip = "%+.1fs  %s" % (max(0.0, (hit_t - origin) / 1000.0), label)
+            if hit_t in self.sample_coverage:
+                tip += "  覆盖 " + gpu_read_coverage_label(self.sample_coverage[hit_t])
+            tip_w = 8 + sum(12 if ord(ch) > 127 else 7 for ch in tip)
             tip_x = hx + 8 if hx + 8 + tip_w <= right else hx - 8 - tip_w
             c.create_rectangle(tip_x, top + 2, tip_x + tip_w, top + 23,
                                fill="#262b34", outline="#46505d")
@@ -4256,15 +4990,16 @@ class NativeChart(object):
             if not pts:
                 continue
             draw = self._downsample(pts, limit)
-            coords = []
-            for x, yv in draw:
-                coords.extend((self._x_for(x, xlo, xhi, left, right),
-                               self._value_for(float(yv), ymin, ymax, top, bottom)))
-            if len(coords) >= 4:
-                c.create_line(*coords, fill=colors[idx], width=1.3, smooth=False)
-            elif len(coords) == 2:
-                c.create_oval(coords[0] - 2, coords[1] - 2, coords[0] + 2, coords[1] + 2,
-                              fill=colors[idx], outline="")
+            for segment in self._segments(draw, self.sample_breaks):
+                coords = []
+                for x, yv in segment:
+                    coords.extend((self._x_for(x, xlo, xhi, left, right),
+                                   self._value_for(float(yv), ymin, ymax, top, bottom)))
+                if len(coords) >= 4:
+                    c.create_line(*coords, fill=colors[idx], width=1.3, smooth=False)
+                elif len(coords) == 2:
+                    c.create_oval(coords[0] - 2, coords[1] - 2, coords[0] + 2, coords[1] + 2,
+                                  fill=colors[idx], outline="")
             # 采样点（多系列每系列 ≤ 90 个，避免 8 核 × 上千点过密）
             pts_step = max(1, len(draw) // 90)
             for i in range(0, len(draw), pts_step):
@@ -4365,16 +5100,9 @@ class NativeFPSApp(object):
         self.initial_source_mode = source_mode
         self.explicit_layer = bool(hub.layer and not hub.pkg)
         self.initial_interval = initial_interval
+        self._gpu_feed_path = hub.gpu_feed_path
         self.cfg = load_config()
-        _base_dir = os.path.dirname(os.path.abspath(CONFIG_PATH))
-        self.data_dir = self.cfg.get("data_dir") or os.path.join(_base_dir, "sessions")
-        old_default = os.path.join(os.path.dirname(_base_dir), "FPSMonitor", "sessions")
-        if os.path.normcase(os.path.normpath(self.data_dir)) == os.path.normcase(os.path.normpath(old_default)):
-            self.data_dir = os.path.join(_base_dir, "sessions")
-        try:
-            os.makedirs(self.data_dir, exist_ok=True)
-        except OSError:
-            self.data_dir = _base_dir
+        self.data_dir = session_directory(self.cfg)
         self.auto_save = True
         self.chart_tags = []        # 单点标注 [(t_ms, text), ...]
         self.interval_marks = []    # 打点/手选备注区间 [{start_ms, end_ms, text, kind}, ...]
@@ -4404,6 +5132,12 @@ class NativeFPSApp(object):
         self._poll_after = None
         self._busy = False
         self._start_pending = False
+        self._refresh_pending = False
+        self._device_scan = 0
+        self._ios_scanning = False
+        self._adb_checking = False
+        self._next_adb_check = time.monotonic() + 2
+        self._retry_package_serial = None
         self._starting_ios = False
         self._device_map = {}        # combo label -> real serial
         self._device_ids = {}        # adb serial -> ro.serialno (stable across TCP ports)
@@ -4418,6 +5152,10 @@ class NativeFPSApp(object):
         self._reconnect_due = 0.0
         self._setup_style()
         self._build()
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+        except OSError as exc:
+            self.error_var.set("无法创建录制目录，请选择可写的目录。%s" % exc)
         self._setup_history_menu()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._tick_clock()
@@ -4476,9 +5214,46 @@ class NativeFPSApp(object):
     def _choose_history_file(self):
         path = self.filedialog.askopenfilename(
             title="打开历史记录", initialdir=self.data_dir,
-            filetypes=(("MyPerfdog 会话", "*.json"), ("所有文件", "*.*")))
-        if path:
+            filetypes=(("性能记录", "*.json *.pd"), ("PerfDog GPU 记录", "*.pd"),
+                       ("所有文件", "*.*")))
+        if path and path.lower().endswith(".pd"):
+            self._import_perfdog_recording(path)
+        elif path:
             self._open_history_file(path)
+
+    def _import_perfdog_recording(self, path):
+        if self._busy or self.hub.running:
+            self.messagebox.showinfo("导入 PerfDog", "请在当前采集或设备操作结束后导入。")
+            return
+        self.status_var.set("正在读取 PerfDog GPU 记录…")
+
+        def convert():
+            target = new_session_path(self.data_dir, "PerfDog_GPU", "")
+            return perfdog_gpu.import_recording(path, target)
+
+        def done(target, error):
+            if error:
+                self.status_var.set("PerfDog 导入失败")
+                self.messagebox.showerror("导入 PerfDog 失败", error)
+            else:
+                self._open_history_file(target)
+
+        self._async(convert, done)
+
+    def _select_gpu_feed(self, external):
+        if self.hub.running or self.hub.replay_series is not None or self._busy:
+            self.messagebox.showinfo("GPU 计数器来源", "请在实时采集开始前选择来源。")
+            return
+        path = ""
+        if external:
+            path = self.filedialog.askopenfilename(
+                title="选择同一设备正在写入的 GPU 实时流", initialdir=self.data_dir,
+                filetypes=(("GPU 实时流", "*.jsonl"),))
+            if not path:
+                return
+        self._gpu_feed_path = path
+        self.gpu_source_var.set("GPU 来源 · 本地流" if path else "GPU 来源 · 设备")
+        self.status_var.set("GPU 实时流 · " + os.path.basename(path) if path else "GPU 计数器由设备采集")
 
     def _set_replay_controls(self):
         replay = self.hub.replay_series is not None
@@ -4619,6 +5394,7 @@ class NativeFPSApp(object):
         style.configure("Accent.TButton", background="#00a86b", foreground="white")
         style.map("Accent.TButton", background=[("active", "#00c47d")])
         style.configure("Sidebar.TButton", padding=(3, 2), font=("Segoe UI", 8))
+        style.configure("Sidebar.TMenubutton", padding=(4, 2), font=("Segoe UI", 8))
         style.configure("SidebarPair.TButton", padding=(1, 1), font=("Segoe UI", 7))
         style.configure("SidebarControl.TButton", padding=(1, 4), font=("Segoe UI", 8))
         style.configure("SidebarPairAccent.TButton", padding=(1, 1), font=("Segoe UI", 7),
@@ -4737,6 +5513,16 @@ class NativeFPSApp(object):
         self.pause_button = ttk.Button(collection_buttons, textvariable=self.pause_text, width=4,
                                        style="SidebarControl.TButton", command=self._pause)
         self.pause_button.grid(row=0, column=2, sticky="ew", padx=1)
+        self.gpu_source_var = tk.StringVar(
+            value="GPU 来源 · 本地流" if self._gpu_feed_path else "GPU 来源 · 设备")
+        self.gpu_source_button = ttk.Menubutton(controls, textvariable=self.gpu_source_var,
+                                               style="Sidebar.TMenubutton")
+        self.gpu_source_button.pack(fill="x", pady=(3, 0))
+        gpu_menu = tk.Menu(self.gpu_source_button, tearoff=False, bg="#252b34", fg="#e2ebf7",
+                           activebackground="#315e8d", activeforeground="white")
+        gpu_menu.add_command(label="设备直接采集（KGSL / Perfetto）", command=lambda: self._select_gpu_feed(False))
+        gpu_menu.add_command(label="选择本地 GPU 实时流…", command=lambda: self._select_gpu_feed(True))
+        self.gpu_source_button.configure(menu=gpu_menu)
 
         cards = ttk.Frame(side_inner)
         cards.pack(fill="x", pady=(0, 3))
@@ -4771,8 +5557,15 @@ class NativeFPSApp(object):
         self.aux_labels = {}
         for i, (key, label) in enumerate((("cpu_total", "整机 CPU"),
                                            ("gpu_usage", "GPU 使用率"),
-                                           ("power", "整机功耗"),
-                                           ("battery_temp", "温度 B/C/G"),
+                                           ("gpu_busy_ms_per_frame", "GPU 忙碌/帧"),
+                                           ("app_cpu_ms_per_frame", "CPU 消耗/帧"),
+                                           ("energy_mj_per_frame", "整机能耗/帧"),
+                                           ("cpu_temp", "CPU 最高温"),
+                                           ("gpu_temp", "GPU 最高温"),
+                                           ("power", "电池功率"),
+                                           ("battery_temp", "电池温度"),
+                                           ("voltage", "电压"),
+                                           ("current", "电流"),
                                            ("app_pss", "应用 PSS"),
                                            ("app_rss", "应用 RSS"),
                                            ("thread_top_cpu", "热点线程"))):
@@ -4832,10 +5625,19 @@ class NativeFPSApp(object):
                                      thresholds=((60, "60", "#f53f3f"), (120, "120", "#ff9d3d")),
                                      selectable=True, view=self.view_state, ttk=ttk,
                                      on_tag=self._add_tag, tags=self.chart_tags)
-        self.power_chart = NativeChart(tk, charts_inner, "功耗 / 电流", "mW",
-                                       height=CHART_HEIGHT, color="#ff9d3d",
-                                       view=self.view_state, ttk=ttk,
-                                       on_tag=self._add_tag, tags=self.chart_tags)
+        def metric_chart(title, unit, color):
+            return NativeChart(tk, charts_inner, title, unit, height=CHART_HEIGHT, color=color,
+                               view=self.view_state, ttk=ttk, on_tag=self._add_tag, tags=self.chart_tags)
+
+        self.frame_charts = {
+            key: metric_chart(title, unit, color)
+            for key, (title, unit, color, _, _) in FRAME_METRICS.items()}
+        self.power_chart = metric_chart("电池端功率", "mW", "#ff9d3d")
+        self.voltage_chart = metric_chart("电池电压", "mV", "#c68bff")
+        self.current_chart = metric_chart("电池电流", "mA", "#4e8cff")
+        self.gpu_counter_charts = {
+            key: metric_chart(title, unit, color)
+            for key, (title, unit, _scale, color) in gpu_counters.METRICS.items()}
         self.cpu_chart = NativeChart(tk, charts_inner, "CPU 频率", "MHz",
                                      height=CHART_HEIGHT, color="#4e8cff",
                                      view=self.view_state, ttk=ttk,
@@ -4879,8 +5681,7 @@ class NativeFPSApp(object):
                                       height=CHART_HEIGHT, color="#ff6b6b",
                                       view=self.view_state, ttk=ttk,
                                       on_tag=self._add_tag, tags=self.chart_tags,
-                                      multi=[("电池", "#ff6b6b"), ("CPU最高", "#ff9d3d"),
-                                             ("GPU最高", "#c792ea")])
+                                      multi=list(THERMAL_LINES[:3]))
         self.thermal_status_chart = NativeChart(
             tk, charts_inner, "系统热状态", "级别 0–6", height=CHART_HEIGHT,
             color="#ff9d3d", view=self.view_state, ttk=ttk,
@@ -4901,13 +5702,7 @@ class NativeFPSApp(object):
                                         height=CHART_HEIGHT, color="#aed581",
                                         view=self.view_state, ttk=ttk,
                                         on_tag=self._add_tag, tags=self.chart_tags,
-                                        multi=[("Memory (PSS)", "#e050d1"),
-                                               ("SwapMemory (PSS)", "#78b42d"),
-                                               ("PrivateDirty", "#ff8c48"),
-                                               ("PrivateClean", "#46c6c1"),
-                                               ("VirtualMemory", "#5687e5"),
-                                               ("AvailableMemory (整机)", "#e2ae37"),
-                                               ("JavaHeap (PSS)", "#ae6de3")])
+                                        multi=[(name, color) for _, name, color in MEMORY_USAGE_LINES])
         self.memory_breakdown_chart = NativeChart(
             tk, charts_inner, "Memory Detail（PSS）", "MiB", height=CHART_HEIGHT,
             view=self.view_state, ttk=ttk, on_tag=self._add_tag, tags=self.chart_tags,
@@ -4924,16 +5719,9 @@ class NativeFPSApp(object):
             tk, charts_inner, "应用线程 CPU Top 5", "%（单核=100）", height=CHART_HEIGHT,
             view=self.view_state, ttk=ttk, on_tag=self._add_tag, tags=self.chart_tags,
             multi=[("线程", "#00d27a")])
-        charts = (self.fps_chart, self.power_chart, self.cpu_chart, self.cpu_limit_chart,
-                  self.cpu_usage_chart, self.cpu_core_chart, self.app_cpu_chart,
-                  self.gpu_freq_chart, self.gpu_usage_chart, self.network_chart,
-                  self.temp_chart, self.thermal_status_chart,
-                  self.brightness_chart, self.refresh_chart, self.battery_level_chart,
-                  self.memory_chart,
-                  self.memory_breakdown_chart, self.vss_chart, self.threads_chart)
-        self.charts = charts
         chart_items = (
-            ("fps", self.fps_chart), ("power", self.power_chart),
+            ("fps", self.fps_chart), *self.frame_charts.items(), ("power", self.power_chart),
+            ("voltage", self.voltage_chart), ("current", self.current_chart),
             ("cpu_freq", self.cpu_chart), ("cpu_usage", self.cpu_usage_chart),
             ("cpu_limits", self.cpu_limit_chart),
             ("cpu_core", self.cpu_core_chart), ("app_cpu", self.app_cpu_chart),
@@ -4946,8 +5734,10 @@ class NativeFPSApp(object):
             ("battery_level", self.battery_level_chart),
             ("memory", self.memory_chart),
             ("memory_detail", self.memory_breakdown_chart), ("vss", self.vss_chart),
-            ("thread_cpu", self.threads_chart))
+            ("thread_cpu", self.threads_chart),
+            *self.gpu_counter_charts.items())
         self.chart_by_id = dict(chart_items)
+        self.charts = charts = tuple(self.chart_by_id.values())
         defaults = [key for key, _chart in chart_items]
         saved_order = self.cfg.get("chart_order")
         self.chart_order = ([("thread_cpu" if key == "ue_threads" else key)
@@ -4955,6 +5745,10 @@ class NativeFPSApp(object):
                              if ("thread_cpu" if key == "ue_threads" else key) in self.chart_by_id]
                             if isinstance(saved_order, list) else [])
         self.chart_order = list(dict.fromkeys(self.chart_order))
+        if "fps" in self.chart_order:
+            after_fps = self.chart_order.index("fps") + 1
+            self.chart_order[after_fps:after_fps] = [
+                key for key in FRAME_METRICS if key not in self.chart_order]
         self.chart_order += [key for key in defaults if key not in self.chart_order]
         saved_visible = self.cfg.get("chart_visible")
         if isinstance(saved_visible, dict) and "thread_cpu" not in saved_visible:
@@ -4962,9 +5756,11 @@ class NativeFPSApp(object):
         self.chart_visible = {key: saved_visible.get(key, True) is not False
                               if isinstance(saved_visible, dict) else True
                               for key in defaults}
+        self._sync_chart_selection()
         self.empty_charts_label = ttk.Label(
             charts_inner, text="所有图表已隐藏。点击左侧「图表管理」重新显示。",
             style="Muted.TLabel")
+        self._build_gpu_notice(charts_inner)
         self._chart_manager_win = None
         self._chart_manager_list = None
         self._apply_chart_layout()
@@ -5070,6 +5866,7 @@ class NativeFPSApp(object):
         if self._closed:
             return
         self.time_var.set(time.strftime("%H:%M:%S"))
+        self._watch_android()
         self.root.after(1000, self._tick_clock)
 
     def _timeline_bounds(self):
@@ -5224,14 +6021,53 @@ class NativeFPSApp(object):
             self.chart_scroll.yview_scroll(-1 if getattr(event, "num", 0) == 4 else 1, "units")
         return "break"
 
-    def _apply_chart_layout(self):
+    def _build_gpu_notice(self, parent):
+        self._empty_gpu_counters = set(self.gpu_counter_charts)
+        self.gpu_notice = panel = self.tk.Frame(parent, bg="#171a20")
+        self.gpu_retry_button = self.ttk.Button(
+            panel, text="重试 GPU 采集", style="Sidebar.TButton", command=self._retry_gpu_counters)
+        panel.columnconfigure(0, weight=1)
+        body = self.tk.Frame(panel, bg="#171a20")
+        body.grid(row=0, column=0, sticky="ew", padx=16, pady=10)
+        self.gpu_notice_text = self.tk.Label(
+            body, text="开始采集后自动检测 GPU 硬件计数器", bg="#171a20", fg="#d9dee7",
+            font=("Segoe UI", 10, "bold"), anchor="w", justify="left")
+        self.gpu_notice_metrics = self.tk.Label(
+            body, bg="#171a20", fg="#a1acbd", font=("Segoe UI", 9), anchor="w", justify="left")
+        self.gpu_notice_text.pack(fill="x")
+        self.gpu_notice_metrics.pack(fill="x", pady=(3, 0))
+
+        def wrap(event):
+            for label in (self.gpu_notice_text, self.gpu_notice_metrics):
+                label.configure(wraplength=max(200, event.width - 8))
+
+        body.bind("<Configure>", wrap)
+        for widget in (panel, body, self.gpu_notice_text, self.gpu_notice_metrics):
+            for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(event, self._on_chart_scroll)
+
+    def _retry_gpu_counters(self):
+        if self.hub.retry_gpu_counters():
+            self._refresh_now()
+
+    def _apply_chart_layout(self, reset_scroll=True):
         for chart in self.charts:
             chart.canvas.pack_forget()
             chart.scrollbar.pack_forget()
         self.empty_charts_label.pack_forget()
+        self.gpu_notice.pack_forget()
+        missing = [key for key in self.chart_order
+                   if key in self._empty_gpu_counters and self.chart_visible[key]]
         shown = 0
         for key in self.chart_order:
             if not self.chart_visible[key]:
+                continue
+            if key in self._empty_gpu_counters:
+                if key == missing[0]:
+                    titles = "  ·  ".join(self.chart_by_id[k].title for k in missing)
+                    self.gpu_notice_metrics.configure(text="%d 项  |  %s" % (len(missing), titles))
+                    self.gpu_notice.pack(fill="x", padx=2, pady=(0, 6))
+                    shown += 1
                 continue
             chart = self.chart_by_id[key]
             chart.canvas.pack(fill="both", expand=True, padx=2, pady=(0, 2))
@@ -5240,7 +6076,8 @@ class NativeFPSApp(object):
             shown += 1
         if not shown:
             self.empty_charts_label.pack(anchor="w", padx=12, pady=12)
-        self.chart_scroll.yview_moveto(0)
+        if reset_scroll:
+            self.chart_scroll.yview_moveto(0)
 
     def _refresh_chart_manager(self, selected=None):
         box = self._chart_manager_list
@@ -5250,10 +6087,13 @@ class NativeFPSApp(object):
             current = box.curselection()
             selected = current[0] if current else 0
         box.delete(0, "end")
+        required = (self.hub.required if self.hub.source != "ios" and self.hub.replay_series is None
+                    else ())
         for key in self.chart_order:
             chart = self.chart_by_id[key]
             box.insert("end", "%s  %s" %
-                       ("☑" if self.chart_visible[key] else "☐", chart.title))
+                       ("☑" if self.chart_visible[key] else "☐", chart.title +
+                        ("（每帧指标需要）" if key in required and not self.chart_visible[key] else "")))
         if self.chart_order:
             selected = max(0, min(selected, len(self.chart_order) - 1))
             box.selection_set(selected)
@@ -5306,13 +6146,32 @@ class NativeFPSApp(object):
             return
         win = self.tk.Toplevel(self.root)
         self._chart_manager_win = win
-        win.title("图表显示与排序")
-        win.geometry("390x515")
-        win.minsize(330, 390)
+        win.title("图表显示与采集")
+        win.geometry("450x630")
+        win.minsize(360, 430)
         win.configure(bg="#111419")
         frame = self.ttk.Frame(win, padding=12)
         frame.pack(fill="both", expand=True)
-        self.ttk.Label(frame, text="拖动图表排序；双击切换显示。").pack(anchor="w")
+        self.ttk.Label(frame, text="拖动排序，双击启用或关闭图表。").pack(anchor="w")
+        if self.hub.source != "ios" and self.hub.replay_series is None:
+            presets = self.ttk.Frame(frame)
+            presets.pack(fill="x", pady=(8, 4))
+            for label, keys in (("功耗测试", android_sampler.POWER_PRESET),
+                                ("常规性能", android_sampler.COMMON_PRESET),
+                                ("全部指标", self.chart_order)):
+                self.ttk.Button(presets, text=label,
+                                command=lambda k=keys: self._apply_preset(k)).pack(
+                                    side="left", padx=(0, 6))
+        gpu = self.ttk.Frame(frame)
+        gpu.pack(fill="x", pady=(8, 4))
+        self.ttk.Label(gpu, text="GPU 硬件计数器").pack(side="left")
+        for label, value in (("七项全关", False), ("七项全开", True)):
+            self.ttk.Button(gpu, text=label, width=9,
+                            command=lambda v=value: self._set_gpu_charts(v)).pack(
+                                side="right", padx=(6, 0))
+        self.ttk.Label(frame, text=("Android 按勾选项采集，每帧指标会保留对应的 FPS 和原始数据。"
+                                    "暂停或全部隐藏会停止手机端采集。"),
+                       wraplength=385, style="Muted.TLabel").pack(anchor="w")
         list_frame = self.ttk.Frame(frame)
         list_frame.pack(fill="both", expand=True, pady=(10, 8))
         box = self.tk.Listbox(list_frame, font=("Segoe UI", 10), bg="#202630",
@@ -5351,6 +6210,7 @@ class NativeFPSApp(object):
         index = selected[0]
         key = self.chart_order[index]
         self.chart_visible[key] = not self.chart_visible[key]
+        self._sync_chart_selection()
         self._apply_chart_layout()
         self._refresh_chart_manager(index)
         self._save_cfg()
@@ -5370,9 +6230,25 @@ class NativeFPSApp(object):
         self._refresh_chart_manager(target)
         self._save_cfg()
 
-    def _set_all_charts(self, visible):
+    def _sync_chart_selection(self):
+        if self.hub.replay_series is None and not isinstance(self.hub, IOSCollectorHub):
+            self.hub.set_charts(key for key, visible in self.chart_visible.items() if visible)
+
+    def _apply_preset(self, keys):
         for key in self.chart_order:
+            self.chart_visible[key] = key in keys
+        self._sync_chart_selection()
+        self._apply_chart_layout()
+        self._refresh_chart_manager()
+        self._save_cfg()
+
+    def _set_gpu_charts(self, visible):
+        self._set_all_charts(visible, gpu_counters.METRICS)
+
+    def _set_all_charts(self, visible, keys=None):
+        for key in (self.chart_order if keys is None else keys):
             self.chart_visible[key] = visible
+        self._sync_chart_selection()
         self._apply_chart_layout()
         self._refresh_chart_manager()
         self._save_cfg()
@@ -5418,7 +6294,7 @@ class NativeFPSApp(object):
             body.configure(state="disabled")
 
         serial = self._serial() or self.hub.serial
-        info = (self.hub.chip_info if self.hub.serial == serial else None)
+        info = (self.hub.chip_info if self.hub.serial == serial and not self.hub._chip_minimal else None)
         if info:
             show(info)
         elif serial:
@@ -5465,6 +6341,8 @@ class NativeFPSApp(object):
                     write_ui_log("后台操作失败: %s" % error)
                 else:
                     write_ui_log("后台操作失败: %s\n%s" % (error, traceback.format_exc()))
+            if self._closed:
+                return
             if concurrent:
                 self.root.after(0, lambda: done(result, error))
             else:
@@ -5479,6 +6357,9 @@ class NativeFPSApp(object):
             if self._start_pending and not self._busy and not self._closed:
                 self._start_pending = False
                 self.root.after(0, self._start)
+            elif self._refresh_pending and not self._busy and not self._closed:
+                self._refresh_pending = False
+                self.root.after(0, self._load_devices)
 
     def _ios_wifi_connect(self, serial):
         """Enable Apple's paired Wi-Fi transport and confirm this iPhone is visible."""
@@ -5693,24 +6574,87 @@ class NativeFPSApp(object):
 
         self._async(work, done)
 
-    def _load_devices(self, *, retry=None):
-        """刷新设备，Android 断线时可指定要重试一次的操作（start 或 packages）。"""
+    def _watch_android(self):
+        """Check for USB changes while idle without scanning Wi-Fi or restarting ADB."""
+        if (self._busy or self._adb_checking or self._starting_ios or self.hub.running or
+                self.hub.replay_series is not None or self._resume_device_id or
+                time.monotonic() < self._next_adb_check):
+            return
+        self._adb_checking = True
+        generation = self._device_scan
+
+        def checked(states, error):
+            self._adb_checking = False
+            self._next_adb_check = time.monotonic() + (5 if error else 2)
+            if (self._closed or self._busy or self.hub.running or self.hub.replay_series is not None
+                    or self._starting_ios or generation != self._device_scan or error):
+                return
+            online = [d for d, state in states.items() if state == "device"]
+            known = {d for d, platform in self._device_platforms.items() if platform == "android"}
+            if set(online) != known:
+                self._load_devices(online=online)
+            elif self._retry_package_serial in online and self._retry_package_serial == self._serial():
+                self._load_packages(reconnect=False)
+            elif not self._device_map:
+                if "unauthorized" in states.values():
+                    self.status_var.set("请解锁手机并允许 USB 调试")
+                elif "offline" in states.values():
+                    self.status_var.set("ADB 设备离线，正在等待连接")
+                elif not states:
+                    self.status_var.set("等待设备连接 · 已开启自动检测")
+
+        self._async(lambda: adb_device_states(self.adb), checked, concurrent=True)
+
+    def _scan_ios_devices(self):
+        """Merge the slower Bonjour scan without blocking Android selection or package reads."""
+        if self._ios_scanning:
+            return
+        self._ios_scanning = True
+
+        def done(devices, error):
+            self._ios_scanning = False
+            if self._closed or self.hub.replay_series is not None:
+                return
+            if error:
+                if not self._device_map and self._preferred_device_id and re.fullmatch(
+                        r"[0-9a-fA-F-]{24,}", self._preferred_device_id):
+                    self.error_var.set(error)
+                return
+            mapping = {}
+            for device in devices:
+                udid = str(device["udid"])
+                name = device.get("name") or device.get("market_name") or "iPhone/iPad"
+                version = device.get("product_version") or ""
+                connection = "无线" if device.get("connection_type") == "Network" else "USB"
+                label = "iOS %s · %s %s · %s" % (connection, name, version, udid[:8])
+                mapping[label] = udid
+            self._devices_loaded(mapping, {d: d for d in mapping.values()}, "ios")
+
+        self._async(lambda: list_ios_devices(self.ios_tool), done, concurrent=True)
+
+    def _load_devices(self, *, retry=None, online=None):
+        """Refresh Android first. Keep USB polling independent of slower wireless scans."""
+        if self._closed or self.hub.replay_series is not None:
+            return
+        if self._busy:
+            self._refresh_pending = True
+            return
+        self._device_scan += 1
+        self._next_adb_check = time.monotonic() + 2
         self.status_var.set("设备已断开，正在重新连接…" if retry else "正在读取设备…")
         preferred_serial = self._serial() or self._preferred_serial
         preferred_id = self._preferred_device_id
         known_wifi = dict(self._known_wifi_targets)
-        # Android 断线重试时保留已有的 iOS 选项，避免再等一次 Bonjour 扫描。
-        existing_ios = {label: serial for label, serial in self._device_map.items()
-                        if self._device_platforms.get(serial) == "ios"}
 
         def work():
             ios_preferred = bool(re.fullmatch(r"[0-9a-fA-F-]{24,}", preferred_serial or ""))
             try:
-                devs = get_devices(self.adb)
+                devs = get_devices(self.adb) if online is None else online
                 adb_error = None
-            except (OSError, ToolError) as exc:
+            except (OSError, ToolError, subprocess.TimeoutExpired) as exc:
                 devs, adb_error = [], str(exc)
-            if not adb_error and not ios_preferred and preferred_serial not in devs:
+            if (online is None and not adb_error and not ios_preferred and
+                    preferred_serial not in devs and (not devs or (preferred_id and preferred_id not in devs))):
                 cached = (preferred_serial if ":" in preferred_serial else
                           known_wifi.get(preferred_id, ""))
                 if (cached not in devs and
@@ -5723,73 +6667,70 @@ class NativeFPSApp(object):
                 if preferred_id not in devs and cached not in devs:
                     connect_adb_mdns_devices(self.adb)
                     devs = get_devices(self.adb)
-            labels = []
             mapping = {}
             identities = {}
-            platforms = {}
             for d in devs:
                 model = ""
                 try:
                     identities[d] = adb_device_id(self.adb, d)
-                except ToolError as exc:
+                except (ToolError, subprocess.TimeoutExpired) as exc:
                     if adb_disconnected(exc):
                         continue
                     identities[d] = d
                 try:
                     model = adb_shell(self.adb, d, ["getprop", "ro.product.marketname"],
                                       timeout=8).strip()
-                except ToolError:
+                except (ToolError, subprocess.TimeoutExpired):
                     pass
                 if not model:
                     try:
                         model = adb_shell(self.adb, d, ["getprop", "ro.product.model"],
                                           timeout=8).strip()
-                    except ToolError:
+                    except (ToolError, subprocess.TimeoutExpired):
                         pass
                 label = ("%s · %s" % (d, model)) if model else d
                 mapping[label] = d
-                platforms[d] = "android"
-                labels.append(label)
-            ios_error = None
-            ios_labels = existing_ios
-            if not retry:
-                ios_labels = {}
-                try:
-                    ios_devices = list_ios_devices(self.ios_tool)
-                except (ToolError, ValueError, OSError) as exc:
-                    ios_devices, ios_error = [], str(exc)
-                for device in ios_devices:
-                    udid = str(device["udid"])
-                    name = device.get("name") or device.get("market_name") or "iPhone/iPad"
-                    version = device.get("product_version") or ""
-                    connection = ("无线" if device.get("connection_type") == "Network"
-                                  else "USB")
-                    label = "iOS %s · %s %s · %s" % (connection, name, version, udid[:8])
-                    ios_labels[label] = udid
-            for label, udid in ios_labels.items():
-                labels.append(label)
-                mapping[label] = udid
-                identities[udid] = udid
-                platforms[udid] = "ios"
-            return labels, mapping, identities, platforms, adb_error, ios_error
+            return mapping, identities, adb_error
+
         def done(result, error):
-            # 等待连接期间若用户已切换手机，不在新手机上执行原来的启动请求。
-            same_device = preferred_id == self._preferred_device_id
-            self._devices_loaded(result, error, retry=retry if same_device else None)
+            if self._closed or self.hub.replay_series is not None:
+                return
+            if error:
+                self.status_var.set("设备读取失败")
+                self.error_var.set(error)
+            else:
+                mapping, identities, adb_error = result
+                # If the user switched phones, never replay the old launch request.
+                same_device = preferred_id == self._preferred_device_id
+                self._devices_loaded(mapping, identities, "android", adb_error,
+                                     retry=retry if same_device else None)
+            if not retry and online is None:
+                self._scan_ios_devices()
+
         self._async(work, done)
 
-    def _devices_loaded(self, result, error, *, retry=None):
-        if error:
-            self.status_var.set("设备读取失败")
-            self.error_var.set(error)
-            return
-        labels, mapping, identities, platforms, adb_error, ios_error = result
-        wanted_serial = self._serial() or self._preferred_serial
-        match = match_device_label(mapping, identities, wanted_serial, self._preferred_device_id)
+    def _devices_loaded(self, found, ids, platform, error=None, *, retry=None):
+        selected = self._serial()
+        wanted_serial = selected or self._preferred_serial
+        selected_platform = self._device_platforms.get(selected)
+        # A late result for one platform must not replace the other platform's devices.
+        others = {label: d for label, d in self._device_map.items()
+                  if self._device_platforms.get(d) != platform}
+        mapping = {**found, **others} if platform == "android" else {**others, **found}
+        identities = {d: self._device_ids.get(d, d) for d in others.values()}
+        identities.update(ids)
+        platforms = {d: self._device_platforms[d] for d in others.values()}
+        platforms.update({d: platform for d in found.values()})
+        labels = list(mapping)
         self._device_map = mapping
         self._device_ids = identities
         self._device_platforms = platforms
         self.device_combo["values"] = labels
+        if selected_platform and selected_platform != platform:
+            return
+        if platform == "ios" and not found and not selected_platform:
+            return
+        match = match_device_label(mapping, identities, wanted_serial, self._preferred_device_id)
         self.serial_var.set(match)
         self.wifi_button.configure(state="normal")
         if match:
@@ -5810,9 +6751,10 @@ class NativeFPSApp(object):
                 self._resume_device_id = None
                 self.root.after(250, self._start)
         else:
-            self.status_var.set("原设备未连接；已发现 %d 台设备，请选择" % len(labels))
-            if not labels:
-                self.error_var.set("；".join(x for x in (adb_error, ios_error) if x)[:220])
+            self.status_var.set("已发现 %d 台设备，请选择" % len(labels) if labels else
+                                "等待设备连接 · 已开启自动检测")
+            self.error_var.set((error or "")[:220])
+            self.pkg_combo["values"] = ()
             if self.hub.running:
                 self.error_var.set("目标设备已断开，当前采集无法继续")
             if retry == "start":
@@ -5835,18 +6777,31 @@ class NativeFPSApp(object):
         serial = self._serial()
         if not serial:
             return
+        if self._busy:
+            self._refresh_pending = True
+            return
         self.status_var.set("正在读取应用包…")
-        if (self._device_platforms.get(serial) == "ios" or
-                re.fullmatch(r"[0-9a-fA-F-]{24,}", serial)):
-            self._async(lambda: list_ios_packages(serial, self.ios_tool), self._packages_loaded)
-        else:
-            def done(packages, error):
-                if serial != self._serial():
-                    return
-                if reconnect and error and adb_disconnected(error):
+        ios = (self._device_platforms.get(serial) == "ios" or
+               re.fullmatch(r"[0-9a-fA-F-]{24,}", serial))
+
+        def done(packages, error):
+            if serial != self._serial() or self.hub.replay_series is not None:
+                return
+            if not ios and error and adb_disconnected(error):
+                self._retry_package_serial = serial
+                if reconnect:
                     self._load_devices(retry="packages")
                     return
-                self._packages_loaded(packages, error)
+                self.status_var.set("等待手机连接恢复，将自动刷新应用列表")
+                self.error_var.set("")
+                self.pkg_combo["values"] = ()
+                return
+            self._retry_package_serial = None
+            self._packages_loaded(packages, error)
+
+        if ios:
+            self._async(lambda: list_ios_packages(serial, self.ios_tool), done)
+        else:
             self._async(lambda: list_packages(self.adb, serial), done)
 
     def _packages_loaded(self, packages, error):
@@ -5854,7 +6809,10 @@ class NativeFPSApp(object):
             self.status_var.set("应用包读取失败")
             self.error_var.set(error)
             return
+        self.error_var.set("")
         self.pkg_combo["values"] = packages
+        write_ui_log("设备已连接 · %s · 已读取 %d 个应用" %
+                     (self._device_platforms.get(self._serial(), "android"), len(packages)))
         wireless_ios = (self._device_platforms.get(self._serial()) == "ios" and
                         self.serial_var.get().startswith("iOS 无线"))
         self.status_var.set("iOS 无线已连接 · 应用列表已就绪" if wireless_ios else
@@ -5922,10 +6880,13 @@ class NativeFPSApp(object):
                 re.fullmatch(r"[0-9a-fA-F-]{24,}", serial)):
             self._start_ios(serial, pkg)
             return
+        if hasattr(self, "chart_visible") and not any(self.chart_visible.values()):
+            self._open_chart_manager()
+            self.status_var.set("请选择至少一个采集指标")
+            return
         layer = self.hub.layer if self.explicit_layer and not pkg else ""
         if not serial:
-            if reconnect and self._preferred_serial and (
-                    ":" in self._preferred_serial or self._preferred_device_id in self._known_wifi_targets):
+            if reconnect and self._preferred_serial:
                 self._load_devices(retry="start")
                 return
             self.messagebox.showwarning("无法开始采集", "请先选择已通过 USB 或无线调试连接的 Android 设备。")
@@ -5937,6 +6898,8 @@ class NativeFPSApp(object):
         self.error_var.set("")
         requested_source = self.source_var.get()
         expected_id = self._device_ids.get(serial) or self._preferred_device_id
+        visible = getattr(self, "chart_visible", {"fps": True})
+        need_frames = visible.get("fps") or any(visible.get(k) for k in FRAME_METRICS)
 
         def find_target_layer():
             # 设备列表是上次刷新时的快照。ADB 服务重启后，即使界面保留
@@ -5949,6 +6912,8 @@ class NativeFPSApp(object):
             if pkg and (not app_is_foreground(self.adb, serial, pkg) or
                         fetch_app_pid(self.adb, serial, pkg, strict=True) is None):
                 launch_android_app(self.adb, serial, pkg)
+            if not need_frames:
+                return layer, None, requested_source, identity
             # A launcher/splash surface can precede the real game surface.
             found = layer if not pkg else None
             last_err = None
@@ -5980,7 +6945,7 @@ class NativeFPSApp(object):
                 selected = "latency" if has_frames else "timestats"
             elif requested_source == "auto":
                 selected = "timestats"
-            return found, last_err, selected
+            return found, last_err, selected, identity
 
         def layer_ready(result, error):
             if self._serial() != serial:
@@ -5999,7 +6964,8 @@ class NativeFPSApp(object):
                     "无法开始采集",
                     str(error))
                 return
-            found, last_err, selected = result
+            found, last_err, selected, identity = result
+            self._device_ids[serial] = identity
             if not found:
                 write_ui_log("未找到包名图层: %s" % (last_err or "unknown"))
                 self.status_var.set("未找到应用图层")
@@ -6120,7 +7086,7 @@ class NativeFPSApp(object):
                 self._reset_session_view()
                 self.layer_var.set("")
                 if not self.fixed_save_path:
-                    self.save_path = os.path.join(self.data_dir, default_session_path(pkg, ""))
+                    self.save_path = new_session_path(self.data_dir, pkg, "")
                 self.hub.start()
                 self._save_cfg()
                 self.status_var.set("正在采集 iOS · 请保持设备解锁、应用运行")
@@ -6134,7 +7100,7 @@ class NativeFPSApp(object):
 
         self._async(work, done, concurrent=True)
 
-    def _begin_collection(self, serial, pkg, layer, source, latency_col=2):
+    def _begin_collection(self, serial, pkg, layer, source, latency_col=1):
         try:
             # 新录制保留上一次的文件和标签，避免覆盖前一场测试。
             was_running = self.hub.running
@@ -6166,6 +7132,8 @@ class NativeFPSApp(object):
                 if old_network.is_alive():
                     raise ToolError("上一次网络采集仍在结束中，请稍后重试")
             self.hub._network_thread = None
+            if not self.hub._join_gpu_counters():
+                raise ToolError("上一次 GPU 采集仍在结束中，请稍后重试")
             if isinstance(self.hub, IOSCollectorHub):
                 self.hub = CollectorHub(source, layer, pkg, self._interval_seconds(),
                                         self.hub.window_s, self.adb, serial, power=True)
@@ -6181,11 +7149,14 @@ class NativeFPSApp(object):
                 ch.selection_extra = []
             self._draw_timeline()
             if not self.fixed_save_path:
-                self.save_path = os.path.join(self.data_dir, default_session_path(pkg, layer))
+                self.save_path = new_session_path(self.data_dir, pkg, layer)
             self.hub.paused = False
             self.pause_text.set("暂停")
             self.hub.configure(source=source, serial=serial, pkg=pkg, layer=layer,
+                               gpu_feed_path=self._gpu_feed_path,
+                               gpu_device_id=self._device_ids.get(serial) or serial,
                                interval=self._interval_seconds(), latency_col=latency_col)
+            self._sync_chart_selection()
             self.hub.start()
         except Exception as exc:  # noqa: BLE001
             self.status_var.set("启动失败")
@@ -6208,7 +7179,7 @@ class NativeFPSApp(object):
         self.status_var.set("已停止 · 已自动保存" if saved else "已停止")
 
     def _pause(self):
-        self.hub.paused = not self.hub.paused
+        self.hub.set_paused(not self.hub.paused)
         self.pause_text.set("继续" if self.hub.paused else "暂停")
 
     def _add_tag(self, t_ms, ask_text=True):
@@ -6359,6 +7330,8 @@ class NativeFPSApp(object):
         elif source == "timestats":
             samples = [p for p in series.get("timestats_samples", []) if t0 <= p[0] <= t1]
             stats = summarize_timestats(samples, refresh, fps)
+        elif snap.get("frame_column"):
+            stats = summarize_latency(ft, refresh, [t for t in series["fps_t"] if t0 <= t <= t1], fps)
         else:
             stats = summarize(ft, max((t1 - t0) / 1000.0, 0.0), refresh, fps)
         frame_text = str(stats["frames"]) if stats.get("frames_known", True) else "未知"
@@ -6389,18 +7362,160 @@ class NativeFPSApp(object):
         self.aux_labels["gpu_usage"].configure(text="整机 GPU" if ios else "GPU 使用率")
         self.app_cpu_chart.unit = "%（iOS 归一化）" if ios else "%（单核=100）"
         self.memory_chart.multi = ([('PhysFootprint', '#e050d1')] if ios else
-                                   [("Memory (PSS)", "#e050d1"),
-                                    ("SwapMemory (PSS)", "#78b42d"),
-                                    ("PrivateDirty", "#ff8c48"),
-                                    ("PrivateClean", "#46c6c1"),
-                                    ("VirtualMemory", "#5687e5"),
-                                    ("AvailableMemory (整机)", "#e2ae37"),
-                                    ("JavaHeap (PSS)", "#ae6de3")])
+                                   [(name, color) for _, name, color in MEMORY_USAGE_LINES])
         self.memory_chart.title = "iOS 应用内存" if ios else "Memory Usage"
         self.gpu_usage_chart.title = "整机 GPU 使用率" if ios else "GPU 使用率"
         self.network_chart.title = "Network（iOS 应用进程）" if ios else "Network（应用 UID）"
         self.fps_chart.hint = ("iOS Core Animation 屏幕 FPS；不是目标应用逐帧帧耗时"
                                if ios else None)
+
+    def _refresh_battery(self, snap, powers, refresh, safe_set):
+        replay = snap.get("source") == "replay"
+        now = time.time() * 1000
+        # A voltage-only sample must not hide a recent charge-counter average.
+        for key, chart, read_value in (
+                ("power", self.power_chart, battery_power_mw),
+                ("voltage", self.voltage_chart, lambda p: p[2] / 1000 if p[2] else None),
+                ("current", self.current_chart, lambda p: p[1] / 1000 if p[1] is not None else None)):
+            points = [(p, read_value(p)) for p in powers]
+            points = [(p, v) for p, v in points if v is not None]
+            last, value = points[-1] if points else (None, None)
+            source = last[5] if last and len(last) > 5 else None
+            estimated = source in ("batterystats-estimate", "charge-counter-average")
+            stale = bool(last and not replay and now - last[0] > 30000)
+            if powers and last is not powers[-1] and snap.get("power_note"):
+                stale = True
+            chart.suppress_current = stale
+            text = "--"
+            if last and not stale:
+                fmt = "%+.1f" if key == "current" else "%.0f"
+                text = ("≈" if estimated and key != "voltage" else "") + (fmt % value) + " " + chart.unit
+            self.aux_vars[key].set(text)
+            hint = None
+            if key != "voltage":
+                hint = snap.get("power_note") or {
+                    "charge-counter-average": "电荷计周期平均",
+                    "batterystats-estimate": "系统模型估算",
+                    "ios-battery-charging": "外接电源 · 电池端功率不代表整机用电",
+                }.get(source)
+                if key == "current" and source in ("battery-service-current", "battery-service-plugged"):
+                    hint = "系统即时电流 · 正值流入电池，负值流出电池"
+            chart.empty_text = hint if not last else None
+            chart.hint = ("等待电池计更新" if stale else hint) if last else None
+            safe_set(chart.title, lambda: chart.set_data(
+                [p[0] for p, _ in points], [v for _, v in points], refresh))
+
+    def _refresh_frame_metrics(self, snap, platform, refresh, safe_set):
+        series = snap["series"]
+        stamps = series.get("fps_t") or []
+        now = stamps[-1] if stamps else 0
+        if snap.get("running") and not snap.get("paused"):
+            now = max(now, time.time() * 1000)
+        interval = snap["meta"].get("interval") or self.hub.interval
+        max_age = 1000 * (1 + 2 * interval)
+        for key, chart in self.frame_charts.items():
+            rows = series.get(key) or []
+            _, unit, _, raw, hint = FRAME_METRICS[key]
+            samples = series.get(raw) or []
+            reason = None
+            if raw == "power" and samples and external_power(samples[-1]):
+                reason = "外接电源 · 请在电池放电时查看每帧能耗"
+            elif series.get("fps") and not series["fps"][-1]:
+                reason = "当前 FPS 为 0，无法折算"
+            elif not rows or now - rows[-1][0] > max_age:
+                reason = {"gpu_usage": "需要整机 GPU 使用率和有效 FPS",
+                          "app_cpu": "需要应用 CPU 使用率和有效 FPS",
+                          "power": "需要整机放电功率和有效 FPS"}[raw]
+            if platform == "ios":
+                if raw == "app_cpu":
+                    hint = "应用 CPU 归一化值折算"
+                hint += " · 屏幕 FPS"
+            chart.empty_text = reason
+            chart.hint = (reason or hint) if rows else None
+            chart.suppress_current = bool(reason)
+            self.aux_vars[key].set("--" if reason else "%.1f %s" % (rows[-1][1], unit.split("/")[0]))
+            safe_set(chart.title, lambda: chart.set_data(
+                [r[0] for r in rows], [r[1] for r in rows], refresh))
+
+    def _refresh_gpu_counters(self, snap, platform, refresh, safe_set):
+        names = snap.get("gpu_counter_names") or {}
+        external = snap.get("gpu_counter_source") == "local_feed"
+        prefix = "本地流 · " if external else "整机 · "
+        native = snap.get("gpu_counter_source") in gpu_counters.kgsl.SOURCES
+        native_live = native and snap.get("running") and snap.get("source") != "replay"
+        last_window = None
+        if native:
+            prefix = "整机 · KGSL · "
+            keys = (*self.gpu_counter_charts, gpu_counters.kgsl.READ_COVERAGE)
+            last_window = max((snap["series"][key][-1][0] for key in keys
+                               if snap["series"].get(key)), default=None)
+        if (snap.get("meta") or {}).get("source") == "perfdog":
+            prefix = "PerfDog · "
+        missing = set()
+        for key, chart in self.gpu_counter_charts.items():
+            rows = snap["series"].get(key) or []
+            chart.suppress_current = False
+            chart.sample_coverage = {}
+            breaks = snap.get("gpu_breaks")
+            times = breaks.get(key) if isinstance(breaks, dict) else None
+            chart.sample_breaks = ([t for t in times if type(t) in (int, float)]
+                                   if isinstance(times, list) else ())
+            if native and key == gpu_counters.kgsl.READ_RATE:
+                coverage = snap["series"].get(gpu_counters.kgsl.READ_COVERAGE) or []
+                chart.sample_coverage = {t: pct for t, pct in coverage if pct < 100}
+            if not rows:
+                missing.add(key)
+                if key not in self._empty_gpu_counters:
+                    chart.hint = None
+                    safe_set(chart.title, lambda: chart.set_data([], [], refresh))
+                continue
+            scale = gpu_counters.METRICS[key][2]
+            label = names.get(key)
+            chart.hint = prefix + label if label else None
+            if chart.sample_coverage:
+                chart.hint = "整机 · KGSL · AXI 采样有中断，悬停查看覆盖率"
+                if last_window in chart.sample_coverage:
+                    pct = chart.sample_coverage[last_window]
+                    chart.suppress_current = rows[-1][0] < last_window
+                    chart.hint = "AXI 有效时长 %s · %s" % (
+                        gpu_read_coverage_label(pct), "本窗口留空" if chart.suppress_current else "仅统计有效时段")
+            if native_live:
+                # Leave earlier points visible, but don't present a previous
+                # sample as current after a counter reset or an empty window.
+                note = snap.get("gpu_counter_note")
+                chart.suppress_current = bool(note or snap.get("paused") or rows[-1][0] < last_window)
+                if note:
+                    chart.hint = note
+                elif rows[-1][0] < last_window and last_window not in chart.sample_coverage:
+                    chart.hint = "整机 · KGSL · 本窗口暂无有效读数"
+            if external and snap.get("running") and self.hub.gpu_selection.issubset(names):
+                chart.hint = snap.get("gpu_counter_note") or chart.hint
+            safe_set(chart.title, lambda: chart.set_data(
+                [r[0] for r in rows], [r[1] / scale for r in rows], refresh))
+
+        if missing:
+            note = snap.get("gpu_counter_note")
+            if platform == "ios":
+                note = "iOS 当前采集接口未提供 GPU 硬件计数器"
+            elif native:
+                note = note or ("KGSL 本窗口无有效读数或事件不可用" if missing.intersection(names)
+                                else "KGSL 当前未提供以下指标")
+            elif snap.get("source") == "replay":
+                note = note or "此会话未记录以下 GPU 硬件计数器"
+            elif not external and names and missing.isdisjoint(names):
+                note = "当前驱动未提供以下 GPU 硬件计数器"
+            elif not note:
+                note = ("当前窗口暂无以下 GPU 计数器的样本" if names or snap.get("running")
+                        else "开始采集后自动检测 GPU 硬件计数器")
+            self.gpu_notice_text.configure(text=note)
+            if self.hub.can_retry_gpu_counters():
+                self.gpu_retry_button.grid(row=0, column=1, padx=(0, 16))
+            else:
+                self.gpu_retry_button.grid_remove()
+        # Collapse only for this snapshot. Never overwrite the user's visibility or order.
+        if self._empty_gpu_counters != missing:
+            self._empty_gpu_counters = missing
+            self._apply_chart_layout(reset_scroll=False)
 
     def _refresh_snapshot(self):
         if self._closed:
@@ -6418,6 +7533,21 @@ class NativeFPSApp(object):
             meta = snap.get("meta") or {}
             platform = meta.get("platform", "ios" if meta.get("source") == "ios" else
                                 "ios" if snap.get("source") == "ios" else "android")
+            replaying = snap.get("source") == "replay"
+            locked = replaying or snap.get("running") or self._busy
+            self.gpu_source_button.configure(state="disabled" if locked else "normal")
+            if replaying:
+                self.gpu_source_var.set("GPU 来源 · 历史记录")
+            elif platform == "android" and not any(
+                    self.chart_visible[k] for k in gpu_counters.METRICS):
+                self.gpu_source_var.set("GPU 计数器 · 正在停止" if snap.get("gpu_collecting")
+                                        else "GPU 计数器 · 已关闭")
+            elif self._gpu_feed_path:
+                self.gpu_source_var.set("GPU 来源 · 本地流")
+            elif snap.get("gpu_counter_source") in gpu_counters.kgsl.SOURCES:
+                self.gpu_source_var.set("GPU 来源 · KGSL")
+            else:
+                self.gpu_source_var.set("GPU 来源 · 设备")
             self._configure_platform_labels(platform)
             self.tag_window.configure(text="窗口: %ss" % (meta.get("window_s") or "-"))
             if snap.get("error"):
@@ -6430,7 +7560,7 @@ class NativeFPSApp(object):
                     self._finish_open_interval(time.time() * 1000)
                     self._autosave()
                     self.hub.error = None
-                    self.status_var.set("设备断开，正在自动查找无线连接")
+                    self.status_var.set("设备断开，正在自动查找可用连接")
                     self._reconnect_due = 0.0
             elif snap.get("warning"):
                 self.error_var.set(snap["warning"])
@@ -6441,27 +7571,14 @@ class NativeFPSApp(object):
             elif snap.get("source") == "replay":
                 self.status_var.set("历史回放 · %s" % os.path.basename(self._history_path or "记录"))
             elif snap.get("running"):
-                if platform == "ios" and s.get("fps_t"):
+                if platform == "android" or s.get("fps_t"):
                     self.error_var.set("")
                 self.status_var.set("已暂停" if snap.get("paused") else "正在采集")
-            else:
-                self.status_var.set("已停止")
             refresh = meta.get("refresh_ms") or REFRESH_MS_DEFAULT
             self.view_state.default_span_ms = max(
                 float(getattr(self.hub, "window_s", None) or 300.0) * 1000.0, 1000.0)
             # 所有图表用这份快照的同一时间边界；各指标采样时刻并不相同。
-            time_bounds = []
-            for key, points in s.items():
-                if key in ("ft", "fps") or not points:
-                    continue
-                if key in ("t", "fps_t"):
-                    time_bounds.append((points[0], points[-1]))
-                elif isinstance(points[0], (list, tuple)):
-                    time_bounds.append((points[0][0], points[-1][0]))
-            self.view_state.data_start_ms = (min(first for first, _last in time_bounds)
-                                             if time_bounds else None)
-            self.view_state.data_end_ms = (max(last for _first, last in time_bounds)
-                                           if time_bounds else None)
+            self.view_state.data_start_ms, self.view_state.data_end_ms = series_bounds_ms(s)
 
             def _safe_set(tag, fn):
                 # 单个图表更新异常不影响其它图表（避免一处报错导致后面全部停更）
@@ -6471,6 +7588,16 @@ class NativeFPSApp(object):
                     self.error_var.set("%s: %s" % (tag, exc))
                     _log_ui_error("图表:" + tag, exc)
 
+            boundaries = snap.get("sample_breaks") or {}
+            for key, chart in self.chart_by_id.items():
+                if key in gpu_counters.METRICS:
+                    continue
+                sources = (("fps", FRAME_METRICS[key][3]) if key in FRAME_METRICS else (key,))
+                chart.sample_breaks = sorted(
+                    t for k in sources for t in (boundaries.get(k) or [])
+                    if isinstance(t, (int, float))) if isinstance(boundaries, dict) else []
+            if snap.get("frame_column") == 2:
+                self.fps_chart.hint = "设备未提供上屏时间，使用帧就绪时间"
             _safe_set("FPS", lambda: self.fps_chart.set_data(s.get("fps_t"), s.get("fps"), refresh))
             powers = s.get("power") or []
             ac = s.get("app_cpu") or []
@@ -6492,10 +7619,13 @@ class NativeFPSApp(object):
                            for i in range(1, 4)]
             if temp_values[0] is None and temp:
                 temp_values[0] = temp[-1][1]
-            self.aux_vars["battery_temp"].set(
-                " · ".join("%s %s" % (label, "%.1f" % value if value is not None else "--")
-                           for label, value in zip(("B", "C", "G"), temp_values)) + " °C"
-                if any(value is not None for value in temp_values) else "--")
+            has_cpuss = len(latest_thermal) > 4 and latest_thermal[4] is not None
+            self.aux_labels["cpu_temp"].configure(text="CPU cpuss-0" if has_cpuss else "CPU 最高温")
+            if has_cpuss:
+                temp_values[1] = latest_thermal[4]
+            for key, value in zip(("battery_temp", "cpu_temp", "gpu_temp"), temp_values):
+                fmt = "%d °C" if key == "cpu_temp" and has_cpuss else "%.1f °C"
+                self.aux_vars[key].set(fmt % value if value is not None else "--")
             chart_rss = (memory[-1][2] if memory and len(memory[-1]) > 2 else None)
             self.aux_vars["app_rss"].set("%.1f MiB" % chart_rss if chart_rss is not None
                                          else ("%.1f MiB" % rss[-1][1] if rss else "--"))
@@ -6516,43 +7646,7 @@ class NativeFPSApp(object):
                     "%s %.0f%%" % top if top else "--")
             else:
                 self.aux_vars["thread_top_cpu"].set("--")
-            power_fresh = (snap.get("source") == "replay" or
-                           (powers and time.time() * 1000.0 - powers[-1][0] <= 30000))
-            if powers and power_fresh and not snap.get("power_note"):
-                suffix = {"batterystats-estimate": " 估算",
-                          "charge-counter-average": " 平均"}.get(
-                              powers[-1][5] if len(powers[-1]) >= 6 else None, "")
-                self.aux_vars["power"].set("%.0f mW%s" % (powers[-1][3], suffix))
-            else:
-                self.aux_vars["power"].set("--")
-            if powers:
-                last_t = powers[-1][0]
-                stale = (time.time() * 1000.0 - last_t) / 1000.0 if snap.get("source") != "replay" else 0
-                self.power_chart.suppress_current = bool(snap.get("power_note") or stale > 30)
-                source = powers[-1][5] if len(powers[-1]) >= 6 else None
-                source_text = {
-                    "battery-current": "电池电流实测（整机）",
-                    "battery-service-current": "系统即时电流（整机）",
-                    "charge-counter-average": "电荷计周期平均（整机）",
-                    "batterystats-estimate": "系统模型估算（整机）",
-                    "ios-battery-current": "iOS 电池电流（整机）；传感器更新可能慢于采样周期",
-                    "ios-battery-charging": "iPhone 正在充电；电流有值，放电功耗不适用",
-                }.get(source, "历史数据来源未标记")
-                if snap.get("power_note"):
-                    self.power_chart.hint = snap["power_note"]
-                elif stale > 30:
-                    self.power_chart.hint = ("电池计更新中 · 距上次更新 %.0fs（低负载时更新间隔可达 1-2 分钟）" % stale)
-                else:
-                    self.power_chart.hint = source_text
-                _safe_set("功耗", lambda: self.power_chart.set_data(
-                    [p[0] for p in powers], [p[3] for p in powers],
-                    refresh, [p[1] / 1000.0 for p in powers],
-                    [p[2] / 1000.0 for p in powers]))
-            else:
-                self.power_chart.suppress_current = True
-                self.power_chart.hint = (snap.get("power_note") or
-                                         "等待电池计首次更新（低负载时可达 1-2 分钟）")
-                _safe_set("功耗", lambda: self.power_chart.set_data([], [], refresh))
+            self._refresh_battery(snap, powers, refresh, _safe_set)
             chip = snap.get("chip")
             if chip and chip.get("platform") == "ios":
                 self.chip_var.set("%s\n%s · iOS %s" % (
@@ -6645,15 +7739,19 @@ class NativeFPSApp(object):
                 [r[0] for r in gf], [r[1] for r in gf], refresh))
             _safe_set("GPU使用率", lambda: self.gpu_usage_chart.set_data(
                 [r[0] for r in gu], [r[1] for r in gu], refresh))
+            self._refresh_frame_metrics(snap, platform, refresh, _safe_set)
+            self._refresh_gpu_counters(snap, platform, refresh, _safe_set)
             _safe_set("Network", lambda: self.network_chart.set_multi_data(
                 [r[0] for r in network],
                 [[r[i] if len(r) > i else None for r in network] for i in (1, 2)], refresh))
             self.network_chart.hint = (None if network else
                                        "等待目标应用进程网络统计" if platform == "ios" else
                                        "等待应用 UID 网络计数器；首次采样仅建立基线")
+            ntemps = 4 if any(len(r) > 4 and r[4] is not None for r in thermal) else 3
+            self.temp_chart.multi = list(THERMAL_LINES[:ntemps])
             _safe_set("设备温度", lambda: self.temp_chart.set_multi_data(
                 [r[0] for r in thermal] if thermal else [r[0] for r in temp],
-                [[r[i] if len(r) > i else None for r in thermal] for i in range(1, 4)]
+                [[r[i] if len(r) > i else None for r in thermal] for i in range(1, ntemps + 1)]
                 if thermal else [[r[1] for r in temp], [], []], refresh))
             for key, chart, label in (
                     ("thermal_status", self.thermal_status_chart, "热状态"),
@@ -6673,7 +7771,7 @@ class NativeFPSApp(object):
                                           "无法读取屏幕实际亮度")
             self.refresh_chart.hint = (None if s.get("refresh_rate") else
                                        "无法读取当前屏幕模式")
-            usage_columns = (1,) if platform == "ios" else (1, 5, 10, 11, 6, 12, 13)
+            usage_columns = (1,) if platform == "ios" else [line[0] for line in MEMORY_USAGE_LINES]
             _safe_set("Memory Usage", lambda: self.memory_chart.set_multi_data(
                 [r[0] for r in memory],
                 [[r[i] if len(r) > i else None for r in memory]
@@ -6738,6 +7836,25 @@ class NativeFPSApp(object):
             self.network_chart.unavailable = (snap.get("network_available") is False)
             if platform == "ios" and self.network_chart.unavailable and not network:
                 self.network_chart.hint = "iOS 进程网络统计不可用"
+            if platform == "android" and snap.get("running"):
+                active = set(snap.get("required") or ())
+                if "fps" not in active:
+                    self.metric_vars["fps_now"].set("--")
+                    if not s.get("fps") and not s.get("t"):
+                        self.metric_vars["avg_fps"].set("--")
+                        self.metric_vars["frames"].set("--")
+                for label, keys in (("cpu_total", {"cpu_usage"}), ("gpu_usage", {"gpu_usage"}),
+                                    ("app_rss", {"memory", "app_cpu", "thread_cpu"}),
+                                    ("app_pss", {"memory", "memory_detail"}),
+                                    ("thread_top_cpu", {"thread_cpu"}),
+                                    ("cpu_temp", {"temperature"}), ("gpu_temp", {"temperature"}),
+                                    ("battery_temp", {"temperature"}), ("power", {"power"}),
+                                    ("current", {"current", "power"}),
+                                    ("voltage", {"voltage", "current", "power"})):
+                    if not active & keys:
+                        self.aux_vars[label].set("--")
+                if not active and not self.hub.gpu_selection and not snap.get("paused"):
+                    self.status_var.set("已关闭全部采集 · 可在图表管理中启用")
             self._draw_timeline()
             if self._resume_device_id and not self._busy and time.time() >= self._reconnect_due:
                 self._reconnect_due = time.time() + 10.0
@@ -6765,10 +7882,18 @@ class NativeFPSApp(object):
         s = snap["series"]
         renamed = {"t": "t_ms", "ft": "frame_ms", "fps_t": "fps_ts_ms"}
         series = {renamed.get(key, key): values for key, values in s.items()}
-        for key, value in (("chip", self.hub.chip_info),
+        for key, value in (("device_clock", snap["meta"].get("device_clock")),
+                           ("chip", self.hub.chip_info),
                            ("gpu_available", self.hub.gpu_available),
                            ("gpu_freq_available", self.hub.gpu_freq_available),
                            ("gpu_usage_available", self.hub.gpu_usage_available),
+                           ("gpu_counter_names", snap.get("gpu_counter_names")),
+                           ("gpu_counter_note", snap.get("gpu_counter_note")),
+                           ("gpu_counter_source", snap.get("gpu_counter_source")),
+                           ("gpu_breaks", snap.get("gpu_breaks") or None),
+                           ("sample_breaks", snap.get("sample_breaks") or None),
+                           ("frame_column", snap.get("frame_column")),
+                           ("kgsl_startup", snap.get("kgsl_startup") or None),
                            ("network_available", self.hub.network_available),
                            ("app_process_available", self.hub.app_process_available),
                            ("app_memory_available", self.hub.app_memory_available),
@@ -6905,6 +8030,7 @@ class NativeFPSApp(object):
             self._finish_open_interval(time.time() * 1000)
         if self.hub.replay_series is None:
             self._autosave()
+        self.hub._join_gpu_counters()
         self.root.destroy()
 
     def run(self):
@@ -7484,6 +8610,7 @@ def diag(adb, serial, pkg):
     gpu_type = info.get("gpu") or "未知"
     print("GPU 型号/路径: %s / %s" %
           (gpu_type, "Mali devfreq" if "mali" in gpu_type.lower() else "Adreno KGSL"))
+    print("GPU 硬件计数器试读  %s" % gpu_counters.GpuCounters(adb, serial).diagnose())
     gf, gu = fetch_gpu(adb, serial, gpu_type)
     print("GPU 频率: %s" % ("%.1f MHz" % gf if gf is not None else "设备节点不可读"))
     print("GPU 忙碌度: %s" % ("%.1f%%" % gu if gu is not None else "设备节点不可读"))
@@ -7497,20 +8624,25 @@ def diag(adb, serial, pkg):
         print("应用线程数: %s" % (threads if threads is not None else "不可读"))
         print("电池温度: %s" % ("%.1f °C" % temp if temp is not None else "不可读"))
         thermal = fetch_thermal(adb, serial)
-        print("CPU 温度: %s" % ("%.1f °C" % thermal["cpu"] if "cpu" in thermal else "不可读"))
+        if "cpuss_0" in thermal:
+            print("CPU (cpuss-0): %d °C" % thermal["cpuss_0"])
+        print("CPU 最高温: %s" % ("%.1f °C" % thermal["cpu"] if "cpu" in thermal else "不可读"))
         print("GPU 温度: %s" % ("%.1f °C" % thermal["gpu"] if "gpu" in thermal else "不可读"))
         if _ticks:
             print("应用 VSS: %s" % ("%.1f MiB" % mem["vss"] if "vss" in mem else "不可读"))
     cur, vol, _cap, _prev, src, state = fetch_power(adb, serial)
-    if state and (state["plugged"] or state["status"] == 2):
-        print("电池功耗: 外接电源/充电中；无法计算放电功耗")
-    elif src in ("sysfs", "battery-service"):
-        print("电池功耗: %s（整机，%s uA / %s uV）" %
-              ("系统即时电流可读" if src == "battery-service" else "电流节点可读", cur, vol))
+    if src in ("sysfs", "battery-service"):
+        print("电流: %+.2f mA" % (cur / 1000))
+    if vol:
+        print("电压: %.1f mV" % (vol / 1000))
+    if src in ("sysfs", "battery-service") and vol:
+        print("电池端功率: %.2f mW" % (abs(cur) * vol / 1e9))
     elif src == "dumpsys":
-        print("电池功耗: 电荷计可读；需要较长采样窗口，结果为周期平均（整机）")
+        print("电荷计可读，放电时可采集周期平均功耗")
     else:
-        print("电池功耗: 设备节点不可读")
+        print("电池端功率不可用")
+    if state and (state["plugged"] or state["status"] == 2):
+        print("当前外接电源，电池端功率不代表整机用电")
     print("\n建议: 桌面 UI 可选 auto 自动探测逐帧 latency；无数据时使用 timestats。")
 
 
@@ -7807,6 +8939,20 @@ desired2present histogram is as below:
     assert m2 == meta and s2 == series, (m2, s2)
     assert s2["cpu_freq"][0][1][7] == 1747.2 and s2["cpu_usage"][0][1] == 36.0
 
+    # The packaged program must include both GPU inputs, without an SDK installation.
+    with tempfile.TemporaryDirectory() as folder:
+        stream_path = os.path.join(folder, "counters.jsonl")
+        feed = gpu_feed.LiveCounters(stream_path, "test")
+        values = {key: i for i, key in enumerate(gpu_counters.METRICS)}
+        with gpu_feed.Writer(stream_path, "test") as writer:
+            writer.write(values)
+        with open(stream_path, "rb") as source:
+            assert feed._read(source.readline(), time.time() * 1000)[1] == values
+        samples = [perfdog_gpu.Sample(123, 1, "GPU", labels[0], "", values[key])
+                   for key, labels in gpu_counters.NAMES.items()]
+        imported = perfdog_gpu.replay(samples, "ns")
+        assert set(imported["series"]) == set(values)
+
     # 回放快照结构
     hub = CollectorHub("latency", "L", "com.x", 1.0, 60, "adb", "dev", power=False)
     hub.replay_meta, hub.replay_series = m2, s2
@@ -8072,6 +9218,7 @@ def main():
     ap.add_argument("--out", default=None, help="CLI 模式输出 CSV 路径")
     ap.add_argument("--save", default=None, help="UI 模式会话保存路径（默认自动生成）")
     ap.add_argument("--load", default=None, help="加载历史会话 JSON 回放/统计（可加 --ui 看曲线）")
+    ap.add_argument("--gpu-feed", help="Android UI 读取同设备的本地 GPU JSONL 实时流")
     ap.add_argument("--ui", action="store_true", help="启动原生桌面 UI（实时图表 + 鼠标框选区间统计）")
     ap.add_argument("--port", type=int, default=8765, help="兼容旧命令的保留参数（原生 UI 不使用端口）")
     ap.add_argument("--window", type=float, default=300, help="UI 曲线窗口（秒，默认 300）")
@@ -8081,6 +9228,8 @@ def main():
     ap.add_argument("--selftest", action="store_true", help="内置样例自测解析器")
     ap.add_argument("--no-browser", action="store_true", help="兼容旧命令的保留参数（原生 UI 不打开浏览器）")
     args = ap.parse_args()
+    if args.gpu_feed and (not args.ui or args.load or args.ios):
+        ap.error("--gpu-feed 仅适用于 Android --ui 实时采集")
 
     if args.selftest:
         selftest()
@@ -8103,6 +9252,13 @@ def main():
         snap = hub.snapshot(all_data=True)
         print("== 历史会话统计 ==")
         print("文件: %s" % args.load)
+        if meta.get("source") == "perfdog":
+            print("PerfDog GPU 计数器记录 %.2f 秒" % snap["elapsed_s"])
+            for key, (title, unit, scale, _) in gpu_counters.METRICS.items():
+                rows = snap["series"].get(key)
+                if rows:
+                    print("%s    %d 个样本，末值 %g %s" % (title, len(rows), rows[-1][1] / scale, unit))
+            return
         print("设备: %s | 包: %s | 图层: %s | 源: %s" %
               (meta.get("device"), meta.get("pkg"), meta.get("layer"), meta.get("source")))
         print_stats(snap["stats"])
@@ -8130,6 +9286,7 @@ def main():
         source = args.source if args.source != "auto" else ("latency" if args.layer else "timestats")
         hub = CollectorHub(source, args.layer or "", args.pkg or "", args.interval, args.window,
                            args.adb, serial or "", power=not args.no_power)
+        hub.gpu_feed_path = args.gpu_feed or ""
         if args.save:
             # 结束时自动保存：由 Ctrl+C 触发
             import atexit
@@ -8144,13 +9301,14 @@ def main():
                     for _key in ("cpu_freq", "cpu_core_usage", "cpu_usage", "app_cpu", "app_rss",
                                  "app_threads", "app_memory", "thread_cpu", "ue_threads",
                                  "battery_temp", "thermal",
-                                  "gpu_freq", "gpu_usage", "network"):
+                                  "gpu_freq", "gpu_usage", "network") + EXTRA_METRICS:
                         if snap["series"].get(_key):
                             series[_key] = snap["series"][_key]
                     meta = {"device": hub.serial, "pkg": hub.pkg, "layer": hub.layer,
                             "source": hub.source, "interval": hub.interval,
                             "window_s": hub.window_s,
                             "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+                    meta["device_clock"] = snap["meta"].get("device_clock")
                     meta["chip"] = hub.chip_info
                     meta["gpu_available"] = hub.gpu_available
                     meta["gpu_freq_available"] = hub.gpu_freq_available
@@ -8159,6 +9317,8 @@ def main():
                     meta["app_process_available"] = hub.app_process_available
                     meta["app_memory_available"] = hub.app_memory_available
                     meta["power_note"] = hub.power_note
+                    meta.update({key: snap[key] for key in ("gpu_counter_names", "gpu_counter_note",
+                                                            "gpu_counter_source", "kgsl_startup", "gpu_breaks", "sample_breaks", "frame_column")})
                     save_session(args.save, meta, series)
                     print("\n已保存会话: %s" % args.save)
                 except Exception as e:  # noqa: BLE001

@@ -5,5 +5,5 @@ call scripts\prepare_python.bat
 if errorlevel 1 exit /b 1
 %PY% -u scripts\build_exe.py
 if errorlevel 1 exit /b 1
-echo Built "%MOBILEPERFMONITOR_BUILD_DIR%\dist\MyPerfdog.exe"
-if /i "%~1"=="--run" start "" /d "%MOBILEPERFMONITOR_BUILD_DIR%\dist" "%MOBILEPERFMONITOR_BUILD_DIR%\dist\MyPerfdog.exe"
+echo Built "%MOBILEPERFMONITOR_BUILD_DIR%\MyPerfdog.exe"
+if /i "%~1"=="--run" start "" /d "%MOBILEPERFMONITOR_BUILD_DIR%" "%MOBILEPERFMONITOR_BUILD_DIR%\MyPerfdog.exe"
