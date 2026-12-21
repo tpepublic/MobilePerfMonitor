@@ -22,6 +22,8 @@ Android 优先读取 SurfaceFlinger 逐帧时间戳，必要时使用聚合统�
 
 没有手机时可以运行 `.\start_ui.bat --demo`，用模拟会话查看三项每帧指标。演示只需要 Python 和 Tkinter。
 
+**用 Codex 分析录制**　将 [mobile-perf-monitor](skills/mobile-perf-monitor/) 目录复制到 `~/.codex/skills/`，将 `MPM_HOME` 指向本项目源码根目录。用 `$mobile-perf-monitor 分析最近一次录制` 显式调用技能。分析已有 JSON 或 CSV 时无需连接手机。也可直接运行 `python -B skills/mobile-perf-monitor/scripts/mpm.py summary examples/sample_session.json`。
+
 ## 连接手机
 
 - **Android**　在手机上开启 USB 调试并授权电脑。选择设备和应用后点击“开始”。要改用 Wi-Fi，先点击“无线连接”，确认设备栏显示无线地址后拔线。程序优先使用随包的 ADB，也可以用 `--adb` 指定其他路径。

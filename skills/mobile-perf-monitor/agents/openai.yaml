@@ -1,0 +1,7 @@
+interface:
+  display_name: "Mobile Perf Monitor"
+  short_description: "用 MobilePerfMonitor 采集、分析和对比移动游戏性能"
+  default_prompt: "用 $mobile-perf-monitor 分析最近一次录制，找出卡顿最严重的时间段和可能原因。"
+
+policy:
+  allow_implicit_invocation: false

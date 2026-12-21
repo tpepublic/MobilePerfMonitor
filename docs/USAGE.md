@@ -227,13 +227,25 @@ $clang = Join-Path $env:ANDROID_SDK_ROOT 'ndk\28.2.13676358\toolchains\llvm\preb
 - 控制：左侧信息栏可切换采样周期、打开图表管理；开始、停止、暂停/继续是同一行的等宽按钮，另有导出 CSV、显示全部数据
 - 在 Windows 上双击仓库根目录的 `start_ui.bat` 可以从源码启动。运行 `start_ui.bat --demo` 可以查看示例，其他参数将传给 Python 入口。
 
+## 从历史录制导出 CSV
+
+在工程根目录运行以下命令即可离线导出。请使用新的输出文件名，已有文件会保留。
+
+```powershell
+.\MobilePerfMonitor.exe --load .\examples\sample_session.json --out .\sessions\sample-export.csv
+```
+
+Android 逐帧 CSV 以原始精度保存帧间隔和录制时的刷新周期 `refresh_ms`。桌面导出还保留 `frame_column`，用于复现新旧会话各自的 FPS 统计方式。TimeStats 录制保留原始窗口时长和直方图，缺少直方图时无法计算 Jank。
+
+旧 CSV 可能缺少刷新周期，或将两种 RSS 写入同一列。技能读取这类文件时会说明默认阈值和拆分限制。需要精确复核时，请从原始 JSON 重新导出。
+
 ## 指标口径
 
 | 指标 | 定义 |
 | --- | --- |
 | Avg FPS | 总上屏帧数 ÷ 时长 |
 | FrameTime | 相邻真实上屏时间戳间隔（ms） |
-| Jank | 帧间隔 > 2×帧预算（默认 16.7ms → 33.4ms） |
+| Jank | 帧间隔严格大于录制时的 `2 × refresh_ms`。缺失刷新周期时使用默认阈值 33.4 ms |
 | BigJank | 帧间隔 > 125ms |
 | Slow | 帧间隔 ≥ 50ms（官方慢帧定义） |
 | Drop | 相邻 1s FPS 点下降 > 8 |
@@ -246,7 +258,7 @@ $clang = Join-Path $env:ANDROID_SDK_ROOT 'ndk\28.2.13676358\toolchains\llvm\preb
 | CPU / GPU 温度 | 按 `/sys/class/thermal/thermal_zone*/type` 匹配 `cpuss-0`，读取同目录的 `temp`，换算摄氏度后取整数部分。另行保留 CPU 和 GPU 最高有效温度，最高温缺失时尝试 `dumpsys thermalservice`，仍缺失时显示 `--`。见[小米 12 Pro 温度与内存实测](XIAOMI12PRO_CPU_MEMORY.md) |
 | CPU 各核使用率 | `/proc/stat` 各 `cpuN` 行非空闲时间增量 / 总时间增量；每核心 0–100%，未经频率归一化 |
 | 应用 PSS 内存 | `dumpsys meminfo PID` 的 TOTAL PSS，按共享页比例分摊的应用内存；PID 独立于 `/proc/PID/stat` 获取，进程 CPU 读取受限时仍尝试采集内存 |
-| 应用 RSS 内存 | 优先显示 `dumpsys meminfo PID` 的 TOTAL RSS；该值不可读时卡片退回 `/proc/PID/status` 的 `VmRSS`，两者来源不同，可能有差异 |
+| 应用 RSS 内存 | 卡片优先显示 `dumpsys meminfo PID` 的 TOTAL RSS（`meminfo_rss_mb`），不可读时显示 `/proc/PID/status` 的 VmRSS（`app_rss_mb`）。两者分别以 MiB 统计，时间戳重合时各保留一份 |
 | Memory Usage | Memory 为 `dumpsys meminfo PID` 的 TOTAL PSS。PrivateDirty / PrivateClean 取 TOTAL 表对应列。VirtualMemory 和 SwapMemory 同时读取 `/proc/PID/status` 的 VmSize 与 VmSwap。JavaHeap 取 App Summary 的 Java Heap PSS。全部换算为 MiB |
 | 整机可用内存 | `AvailableMemory (Android)` 将同一次 `/proc/meminfo` 的 MemFree 和 Cached 先求和再整除 1024，CSV 为 `android_avail_mem_mb`。原始内核 `MemAvailable (整机)` 对应 `device_available_memory_mb`。缺少任一求和项时 Android 读数留空 |
 | Memory Detail | NativePss、Gfx、EGL mtrack + GL mtrack（GL）、Unknown、Dalvik Heap、Dalvik Other、Stack、Cursor、Ashmem、Other dev 均取 `dumpsys meminfo PID` 明细表的 Pss Total 列；某设备没有对应行时保留空值。App Summary Graphics 总量另存于 JSON/CSV |

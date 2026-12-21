@@ -4164,7 +4164,8 @@ def serve_ui(hub, port, echarts_path, save_path=None, open_browser=True):
                     meta = {"device": hub.serial, "pkg": hub.pkg, "layer": hub.layer,
                             "source": hub.source, "interval": hub.interval,
                             "window_s": hub.window_s, "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-                    snap = hub.snapshot()
+                    snap = hub.snapshot(all_data=True)
+                    meta["refresh_ms"] = snap["meta"].get("refresh_ms")
                     series = {"t_ms": snap["series"]["t"], "frame_ms": snap["series"]["ft"],
                               "fps_ts_ms": snap["series"]["fps_t"], "fps": snap["series"]["fps"],
                               "power": snap["series"]["power"],
@@ -4239,15 +4240,37 @@ def export_csv(hub, tags=None, interval_marks=None):
     for tid in thread_ids:
         columns.extend(("thread_%d_name" % tid, "thread_%d_cpu_pct" % tid))
     if not ios:
-        columns.extend(("app_vm_swap_mb", "android_avail_mem_mb", "cpuss_0_temp_c"))
+        columns.extend(("app_vm_swap_mb", "android_avail_mem_mb", "cpuss_0_temp_c",
+                        "refresh_ms", "frame_column", "meminfo_rss_mb"))
+    battery_column = "battery_temp_c"
+    if s.get("battery_temp") and any(len(p) > 1 and p[1] is not None for p in s.get("thermal", [])):
+        # Older sessions sampled the battery and the thermal sensors independently.
+        battery_column = "battery_temp_fallback_c"
+        columns.append(battery_column)
+    windows = s.get("timestats_samples") or []
+    if windows:
+        columns.extend(("window_frames", "window_fps", "window_histogram_ms", "window_duration_s"))
     rows = {}
     def put(t, key, value):
-        rows.setdefault(float(t), {})[key] = value
+        # Preserve repeated timestamps within one series after a clock correction.
+        # Different metrics still share a row at the same instant.
+        group = rows.setdefault(float(t), [])
+        for row in group:
+            if key not in row:
+                row[key] = value
+                return
+        group.append({key: value})
     for t, fps in zip(s.get("fps_t", []), s.get("fps", [])):
         put(t, "fps", fps)
     for t, ft in zip(s.get("t", []), s.get("ft", [])):
         if ft:  # timestats 的占位 0 不是逐帧时间
             put(t, "frame_time_ms", ft)
+    # Store the original histogram, never synthesize raw frames for aggregate sources.
+    for t, count, rate, histogram, seconds in windows:
+        put(t, "window_frames", count)
+        put(t, "window_fps", rate)
+        put(t, "window_histogram_ms", json.dumps(histogram or {}, separators=(",", ":")))
+        put(t, "window_duration_s", seconds)
     for point in s.get("power", []):
         if len(point) >= 5:
             for key, value in zip(("current_ua", "voltage_uv", "power_mw", "capacity"),
@@ -4262,7 +4285,7 @@ def export_csv(hub, tags=None, interval_marks=None):
                                 ("app_cpu", app_cpu_column),
                                 ("app_rss", "app_rss_mb"),
                                 ("app_threads", "app_threads"),
-                                ("battery_temp", "battery_temp_c"),
+                                ("battery_temp", battery_column),
                                 ("gpu_freq", "gpu_freq_mhz"),
                                 ("gpu_usage", "gpu_usage_pct"),
                                 ("thermal_status", "thermal_status"),
@@ -4283,7 +4306,8 @@ def export_csv(hub, tags=None, interval_marks=None):
             if value is not None:
                 put(t, "cpu%d_limit_mhz" % i, value)
     for row in s.get("app_memory", []):
-        for index, key in enumerate((app_memory_column, "app_rss_mb", "app_native_heap_mb",
+        # TOTAL RSS and VmRSS can be different even at the same timestamp.
+        for index, key in enumerate((app_memory_column, "meminfo_rss_mb", "app_native_heap_mb",
                                      "app_graphics_mb", "app_swap_pss_mb", "app_vss_mb",
                                      "app_gl_mb", "app_unknown_mb", "app_gfx_mb",
                                      "app_private_dirty_mb", "app_private_clean_mb",
@@ -4334,15 +4358,21 @@ def export_csv(hub, tags=None, interval_marks=None):
                       ("interval_color", mark.get("color") or ""))
         for key, value in fields:
             put(start, key, value)
-        for t, row in rows.items():
+        for t, group in rows.items():
             if start <= t and (end is None or t < end):
-                for key, value in fields:
-                    row[key] = value
+                for row in group:
+                    row.update(fields)
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(columns)
+    # The replay budget is a session property, independent of display Hz samples.
+    refresh = snap["meta"].get("refresh_ms")
     for t in sorted(rows):
-        writer.writerow([t] + [rows[t].get(key, "") for key in columns[1:]])
+        for row in rows[t]:
+            if not ios and ("frame_time_ms" in row or "window_duration_s" in row):
+                row["refresh_ms"] = refresh
+                row["frame_column"] = snap.get("frame_column") or 0
+            writer.writerow([t] + [row.get(key, "") for key in columns[1:]])
     return out.getvalue()
 
 
@@ -8450,7 +8480,7 @@ def collect_latency(adb, serial, layer, duration, interval, out_path):
     print("\n===== 汇总（口径: present 上屏时间戳） =====")
     print_stats(s)
     if out_path:
-        write_csv(out_path, presents_all)
+        write_csv(out_path, presents_all, refresh_ms)
         print("CSV 已保存: %s" % out_path)
     return s
 
@@ -8542,15 +8572,15 @@ def print_stats(s):
         print("  注：帧耗时百分位和卡顿数来自毫秒直方图桶，为近似值。")
 
 
-def write_csv(out_path, presents):
+def write_csv(out_path, presents, refresh_ms=REFRESH_MS_DEFAULT):
     times = frame_times_ms_from_presents(presents)
     with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["present_time_ns", "frame_time_ms"])
+        w.writerow(["present_time_ns", "frame_time_ms", "refresh_ms"])
         for i in range(1, len(presents)):
-            w.writerow([presents[i], round(times[i - 1], 3)])
+            w.writerow([presents[i], times[i - 1], refresh_ms])
         if presents:
-            w.writerow([presents[0], ""])
+            w.writerow([presents[0], "", refresh_ms])
 
 
 # ---------------------------------------------------------------- 诊断
@@ -9231,7 +9261,7 @@ def main():
     ap.add_argument("--duration", type=float, default=30, help="采集时长（秒）")
     ap.add_argument("--interval", type=float, default=None,
                     help="请求采样周期（秒，0.5–5；默认使用上次设置或 1s）")
-    ap.add_argument("--out", default=None, help="CLI 模式输出 CSV 路径")
+    ap.add_argument("--out", default=None, help="CLI 输出 CSV 路径，配合 --load 从历史会话新建 CSV")
     ap.add_argument("--save", default=None, help="UI 模式会话保存路径（默认自动生成）")
     ap.add_argument("--load", default=None, help="加载历史会话 JSON 回放/统计（可加 --ui 看曲线）")
     ap.add_argument("--gpu-feed", help="Android UI 读取同设备的本地 GPU JSONL 实时流")
@@ -9264,6 +9294,16 @@ def main():
         hub.gpu_available = meta.get("gpu_available")
         if args.ui:
             launch_native_ui(hub, args.adb, args.save, ios_tool=args.ios_tool)
+            return
+        if args.out:
+            content = export_csv(hub, series.get("annotations") or series.get("tags"),
+                                 series.get("interval_marks"))
+            try:
+                with open(args.out, "x", encoding="utf-8-sig", newline="") as stream:
+                    stream.write(content)
+            except OSError as exc:
+                raise ToolError("无法新建 CSV 文件 %s" % exc) from exc
+            print("CSV 已保存: %s" % args.out)
             return
         snap = hub.snapshot(all_data=True)
         print("== 历史会话统计 ==")
@@ -9324,6 +9364,7 @@ def main():
                             "source": hub.source, "interval": hub.interval,
                             "window_s": hub.window_s,
                             "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+                    meta["refresh_ms"] = snap["meta"].get("refresh_ms")
                     meta["device_clock"] = snap["meta"].get("device_clock")
                     meta["chip"] = hub.chip_info
                     meta["gpu_available"] = hub.gpu_available
