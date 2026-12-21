@@ -155,7 +155,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="只读检查 PerfDog .pd 记录或离线 .db 缓存中的 GPU 数值")
     parser.add_argument("input", type=Path)
     parser.add_argument("--csv", type=Path, help="导出原始时间、名称、单位、数值和样本数")
-    parser.add_argument("--json", type=Path, help="输出 MyPerfdog 回放文件，仅包含可确认的指标")
+    parser.add_argument("--json", type=Path, help="输出 MobilePerfMonitor 回放文件，仅包含可确认的指标")
     parser.add_argument("--time-unit", choices=_TIME_TO_MS, help="原始时间戳单位，生成回放时必填")
     args = parser.parse_args(argv)
     reader = {".pd": recording_rows, ".db": cache_rows}.get(args.input.suffix.lower())

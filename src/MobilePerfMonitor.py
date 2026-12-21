@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-myperfdog.py —— MyPerfdog Android 性能采集工具（无侵入）
+MobilePerfMonitor.py —— MobilePerfMonitor Android 性能采集工具（无侵入）
 
 原理：通过 adb + 系统接口读取 SurfaceFlinger 数据。
 latency 有权限时使用逐帧上屏时间戳；否则用 timestats 聚合 FPS。
@@ -13,12 +13,12 @@ latency 有权限时使用逐帧上屏时间戳；否则用 timestats 聚合 FPS
   gfxinfo    : dumpsys gfxinfo <pkg> framestats   逐帧阶段时间戳；对非 debuggable 应用在部分版本受限
 
 用法示例：
-  python src/myperfdog.py --diag --pkg com.game.xxx        # 数据源可用性诊断（先跑这个）
-  python src/myperfdog.py --list                            # 列出 SurfaceFlinger 全部图层
-  python src/myperfdog.py --pkg com.game.xxx --duration 60  # 自动选源采集 60 秒
-  python src/myperfdog.py --layer "SurfaceView[...]@0(BLAST)#123" --duration 30 --out metrics.csv
-  python src/myperfdog.py --source timestats --pkg com.game.xxx --duration 60
-  python src/myperfdog.py --selftest                        # 内置样例验证解析器
+  python src/MobilePerfMonitor.py --diag --pkg com.game.xxx        # 数据源可用性诊断（先跑这个）
+  python src/MobilePerfMonitor.py --list                            # 列出 SurfaceFlinger 全部图层
+  python src/MobilePerfMonitor.py --pkg com.game.xxx --duration 60  # 自动选源采集 60 秒
+  python src/MobilePerfMonitor.py --layer "SurfaceView[...]@0(BLAST)#123" --duration 30 --out metrics.csv
+  python src/MobilePerfMonitor.py --source timestats --pkg com.game.xxx --duration 60
+  python src/MobilePerfMonitor.py --selftest                        # 内置样例验证解析器
 
 依赖：Python 3.7+，仅标准库；主机需有 adb，设备开启 USB 调试。
 """
@@ -59,7 +59,10 @@ else:
 # imported lazily by the desktop UI below as well, so the command-line
 # collector remains usable on machines without a graphical environment.
 
-DEFAULT_IOS_TOOL = os.environ.get("MYPERFDOG_TIDEVICE", "tidevice")
+# Older settings and the helper bundled in the v1.0.0 runtime use this prefix.
+LEGACY_NAME = "MyPerfdog"
+DEFAULT_IOS_TOOL = os.environ.get("MOBILEPERFMONITOR_TIDEVICE",
+                                  os.environ.get(LEGACY_NAME.upper() + "_TIDEVICE", "tidevice"))
 IOS_DEVICE_TRANSPORT = {}  # UDID -> usbmux / mobdev2, refreshed by discovery
 REFRESH_MS_DEFAULT = 16.7          # 默认 60Hz 帧预算
 JANK_MULT = 2.0                    # 帧间隔 > 2 个 VSYNC 预算 → jank 帧
@@ -159,7 +162,7 @@ def run_ios_tool(args, timeout=20, tool=DEFAULT_IOS_TOOL):
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except FileNotFoundError:
-        raise ToolError("未找到 tidevice。请安装可运行的 tidevice，或设置 MYPERFDOG_TIDEVICE 路径")
+        raise ToolError("未找到 tidevice。请安装可运行的 tidevice，或设置 MOBILEPERFMONITOR_TIDEVICE 路径")
     except OSError as exc:
         raise ToolError("tidevice 无法启动: %s" % exc)
     except subprocess.TimeoutExpired:
@@ -173,14 +176,16 @@ def run_ios_tool(args, timeout=20, tool=DEFAULT_IOS_TOOL):
 
 def available_ios_modern_tool():
     """Prefer the shipped collector so a working iOS setup needs no Python install."""
-    explicit = os.environ.get("MYPERFDOG_PYMOBILEDEVICE3")
+    explicit = os.environ.get("MOBILEPERFMONITOR_PYMOBILEDEVICE3",
+                              os.environ.get(LEGACY_NAME.upper() + "_PYMOBILEDEVICE3"))
     if explicit:
         return explicit
-    for directory in tool_dirs():
-        for subdir in ("MyPerfdogIOS", ""):
-            candidate = os.path.join(directory, subdir, "MyPerfdogIOS.exe")
-            if os.path.isfile(candidate):
-                return candidate
+    for helper in ("MobilePerfMonitorIOS", LEGACY_NAME + "IOS"):
+        for directory in tool_dirs():
+            for subdir in (helper, ""):
+                candidate = os.path.join(directory, subdir, helper + ".exe")
+                if os.path.isfile(candidate):
+                    return candidate
     return shutil.which("pymobiledevice3")
 
 
@@ -300,20 +305,30 @@ def ios_modern_command(tool, serial, *args, transport=None):
     return cmd
 
 
+def ios_modern_env(serial, transport, core_device=False):
+    if transport != "mobdev2" and not core_device:
+        return None
+    env = os.environ.copy()
+    if transport == "mobdev2":
+        env["MOBILEPERFMONITOR_IOS_TRANSPORT"] = "mobdev2"
+        # The v1.0.0 helper still reads its original environment keys.
+        legacy = LEGACY_NAME.upper() + "_IOS_"
+        env[legacy + "TRANSPORT"] = "mobdev2"
+        if "MOBILEPERFMONITOR_IOS_DEBUG" in env:
+            env[legacy + "DEBUG"] = env["MOBILEPERFMONITOR_IOS_DEBUG"]
+    if serial:
+        env["PYMOBILEDEVICE3_UDID"] = serial
+    return env
+
+
 def run_ios_modern(args, serial, timeout=180, tool=None, transport=None):
     tool = tool or available_ios_modern_tool()
     if not tool or not (os.path.isfile(tool) or shutil.which(tool)):
-        raise ToolError("未找到随 MyPerfdog 分发的 iOS 采集组件；"
-                        "请保留 MyPerfdog.exe 旁边的 runtime 文件夹。")
+        raise ToolError("未找到随 MobilePerfMonitor 分发的 iOS 采集组件；"
+                        "请保留 MobilePerfMonitor.exe 旁边的 runtime 文件夹。")
     try:
         transport = transport or IOS_DEVICE_TRANSPORT.get(serial, "usbmux")
-        env = None
-        if transport == "mobdev2" or args[:2] == ("developer", "core-device"):
-            env = os.environ.copy()
-            if transport == "mobdev2":
-                env["MYPERFDOG_IOS_TRANSPORT"] = "mobdev2"
-            if serial:
-                env["PYMOBILEDEVICE3_UDID"] = serial
+        env = ios_modern_env(serial, transport, args[:2] == ("developer", "core-device"))
         result = subprocess.run(ios_modern_command(tool, serial, *args,
                                                    transport=transport),
                                 capture_output=True, text=True, encoding="utf-8",
@@ -1984,7 +1999,7 @@ def load_session(path):
     with open(path, "r", encoding="utf-8") as f:
         payload = json.load(f)
     if not isinstance(payload, dict):
-        raise ToolError("不是 MyPerfdog 会话文件: %s" % path)
+        raise ToolError("不是 MobilePerfMonitor 会话文件: %s" % path)
     if payload.get("version") != 2:
         raise ToolError("会话文件版本不支持: %s" % path)
     meta, series = payload.get("meta"), payload.get("series")
@@ -3701,10 +3716,7 @@ class IOSCollectorHub(CollectorHub):
         cmd = ([self.ios_modern_tool] + list(args) if kind == "combined" else
                ios_modern_command(self.ios_modern_tool, self.serial, *args,
                                   transport=transport))
-        env = (dict(os.environ, MYPERFDOG_IOS_TRANSPORT="mobdev2")
-               if transport == "mobdev2" else None)
-        if env is not None:
-            env["PYMOBILEDEVICE3_UDID"] = self.serial
+        env = ios_modern_env(self.serial, transport)
         process = None
         details = []
         first_graphics_sample = kind == "graphics"
@@ -3835,7 +3847,7 @@ class IOSCollectorHub(CollectorHub):
                 else:
                     self.warning = "iOS GPU 数据不可用: %s" % detail
         except FileNotFoundError:
-            message = "未找到 tidevice。请安装可运行的 tidevice，或设置 MYPERFDOG_TIDEVICE 路径"
+            message = "未找到 tidevice。请安装可运行的 tidevice，或设置 MOBILEPERFMONITOR_TIDEVICE 路径"
             if essential:
                 self.error = message
             else:
@@ -3935,9 +3947,9 @@ class IOSCollectorHub(CollectorHub):
 
 _app_dir = program_dir()
 UI_LOG_PATH = os.path.join(_app_dir, "ui_error.log")
-CONFIG_PATH = os.path.join(_app_dir, "myperfdog_config.json")
+CONFIG_PATH = os.path.join(_app_dir, "MobilePerfMonitor_config.json")
 LEGACY_CONFIG_PATH = os.path.join(_app_dir, "fps_config.json")
-LOG_PATH = os.path.join(_app_dir, "myperfdog.log")
+LOG_PATH = os.path.join(_app_dir, "MobilePerfMonitor.log")
 
 
 def write_ui_log(message):
@@ -3949,7 +3961,8 @@ def write_ui_log(message):
 
 
 def load_config():
-    for path in (CONFIG_PATH, LEGACY_CONFIG_PATH):
+    previous = os.path.join(os.path.dirname(CONFIG_PATH), LEGACY_NAME.lower() + "_config.json")
+    for path in (CONFIG_PATH, previous, LEGACY_CONFIG_PATH):
         try:
             with open(path, encoding="utf-8") as f:
                 return json.load(f)
@@ -5117,9 +5130,9 @@ class NativeFPSApp(object):
         if self.hub.replay_series is not None:
             self._load_replay_annotations(self.hub.replay_series)
         self.root = tk_module.Tk()
-        self.root.title("MyPerfdog · Android 性能分析")
+        self.root.title("MobilePerfMonitor · Android 性能分析")
         icon_dir = getattr(sys, "_MEIPASS", os.path.join(PROJECT_DIR, "assets"))
-        icon_path = os.path.join(icon_dir, "myperfdog.ico")
+        icon_path = os.path.join(icon_dir, "MobilePerfMonitor.ico")
         if os.path.isfile(icon_path):
             try:
                 self.root.iconbitmap(icon_path)
@@ -5319,7 +5332,7 @@ class NativeFPSApp(object):
         self.full_var.set(True)
         self._reset_session_view()
         self._set_replay_controls()
-        self.root.title("MyPerfdog · 历史记录 · %s" % os.path.basename(path))
+        self.root.title("MobilePerfMonitor · 历史记录 · %s" % os.path.basename(path))
         self._recent_history_files = [path] + [item for item in self._recent_history_files
                                                if os.path.normcase(os.path.abspath(item)) !=
                                                os.path.normcase(os.path.abspath(path))]
@@ -5358,7 +5371,7 @@ class NativeFPSApp(object):
         self._history_path = None
         self._reset_session_view()
         self._set_replay_controls()
-        self.root.title("MyPerfdog · Android 性能分析")
+        self.root.title("MobilePerfMonitor · Android 性能分析")
         self._refresh_now()
         self._load_devices()
 
@@ -5456,17 +5469,19 @@ class NativeFPSApp(object):
         self.sidebar_scroll.bind("<MouseWheel>", self._on_sidebar_scroll)
         self.sidebar_scroll.bind("<Button-4>", self._on_sidebar_scroll)
         self.sidebar_scroll.bind("<Button-5>", self._on_sidebar_scroll)
-        self.root.bind("<Configure>", self._resize_sidebar, add="+")
-
         header = ttk.Frame(side_inner)
         header.pack(fill="x", pady=(0, 5))
-        header_top = ttk.Frame(header)
-        header_top.pack(fill="x")
-        ttk.Label(header_top, text="MyPerfdog", style="SidebarTitle.TLabel").pack(side="left")
+        title = ttk.Label(header, text="MobilePerfMonitor", style="SidebarTitle.TLabel")
+        title.pack(anchor="w")
+        self._sidebar_min_width = max(160, title.winfo_reqwidth() + side_vsb.winfo_reqwidth() + 4)
+        sidebar.configure(width=self._sidebar_min_width)
+        self.root.bind("<Configure>", self._resize_sidebar, add="+")
+        timing = ttk.Frame(header)
+        timing.pack(fill="x")
         self.time_var = tk.StringVar(value=time.strftime("%H:%M:%S"))
-        ttk.Label(header_top, textvariable=self.time_var, style="Muted.TLabel").pack(side="right")
-        self.tag_window = ttk.Label(header, text="窗口: -", style="Muted.TLabel")
-        self.tag_window.pack(anchor="w")
+        ttk.Label(timing, textvariable=self.time_var, style="Muted.TLabel").pack(side="right")
+        self.tag_window = ttk.Label(timing, text="窗口: -", style="Muted.TLabel")
+        self.tag_window.pack(side="left")
         self.status_var = tk.StringVar(value="就绪")
         self.status_label = ttk.Label(header, textvariable=self.status_var, style="Muted.TLabel")
         self.status_label.pack(anchor="w")
@@ -5829,7 +5844,8 @@ class NativeFPSApp(object):
     def _resize_sidebar(self, event):
         if event.widget is self.root:
             # About one tenth of the window; keep forms usable at the minimum size.
-            self.sidebar_scroll.master.configure(width=max(160, min(220, int(event.width * 0.11))))
+            width = max(self._sidebar_min_width, min(220, int(event.width * 0.11)))
+            self.sidebar_scroll.master.configure(width=width)
 
     def _short_data_dir(self):
         path = os.path.normpath(self.data_dir)
@@ -6369,7 +6385,7 @@ class NativeFPSApp(object):
         def work():
             tool = available_ios_modern_tool()
             if not tool:
-                raise ToolError("缺少 MyPerfdogIOS 采集组件")
+                raise ToolError("缺少 MobilePerfMonitorIOS 采集组件")
             devices = list_ios_devices(self.ios_tool)
             device = next((item for item in devices if item["udid"] == serial), None)
             if not device:
@@ -7050,7 +7066,7 @@ class NativeFPSApp(object):
                 return info, launch_warning, modern_tool, process_id
             info = fetch_ios_device_info(serial, self.ios_tool)
             if ios_needs_modern_backend(info):
-                raise ToolError("iOS 17+ 需要随程序分发的 MyPerfdogIOS 文件夹；"
+                raise ToolError("iOS 17+ 需要随程序分发的 MobilePerfMonitorIOS 文件夹；"
                                 "请保留该文件夹后重试。")
             try:
                 run_ios_tool(["-u", serial, "launch", "--skip-running", pkg],
@@ -8059,7 +8075,7 @@ UI_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MyPerfdog</title>
+<title>MobilePerfMonitor</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #17181a; color: #e5e6eb; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 14px; }
@@ -8086,7 +8102,7 @@ UI_HTML = """<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="head">
-    <h1>MyPerfdog</h1>
+    <h1>MobilePerfMonitor</h1>
     <span class="tag" id="tagSource">-</span>
     <span class="tag" id="tagLayer">-</span>
     <span class="tag" id="tagWindow">-</span>
@@ -9203,7 +9219,7 @@ desired2present histogram is as below:
 # ---------------------------------------------------------------- 入口
 
 def main():
-    ap = argparse.ArgumentParser(description="Android FPS 采集工具（无侵入）")
+    ap = argparse.ArgumentParser(description="MobilePerfMonitor · Android / iOS 性能采集工具")
     ap.add_argument("--adb", default=default_adb(), help="adb 可执行文件路径（优先使用程序自带的 adb）")
     ap.add_argument("--ios", action="store_true", help="使用随程序提供的 iOS 采集组件（配合 --ui）")
     ap.add_argument("--ios-tool", default=None, help="旧版 tidevice 可执行文件路径（回退用途）")

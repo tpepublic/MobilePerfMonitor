@@ -31,10 +31,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not install iOS build dependencies.' }
 
 $wintun = Join-Path $venvDir 'Lib\site-packages\pytun_pmd3\wintun\bin\amd64\wintun.dll'
 if (-not (Test-Path -LiteralPath $wintun)) { throw 'The Wintun DLL is missing from pytun_pmd3.' }
-& $venvPython -m PyInstaller --noconfirm --onedir --console --name MyPerfdogIOS `
+& $venvPython -m PyInstaller --noconfirm --onedir --console --name MobilePerfMonitorIOS `
     --distpath $distDir --workpath $workDir --specpath $workDir `
     --collect-all pymobiledevice3 --collect-all pykdebugparser --copy-metadata pyimg4 `
     --add-binary "$wintun;pytun_pmd3/wintun/bin/amd64" $entry
 if ($LASTEXITCODE -ne 0) { throw 'iOS helper packaging failed.' }
 
-Write-Output "Built $distDir\MyPerfdogIOS\MyPerfdogIOS.exe"
+Write-Output "Built $distDir\MobilePerfMonitorIOS\MobilePerfMonitorIOS.exe"

@@ -1,6 +1,6 @@
-# MyPerfdog — Android / iOS 性能采集工具
+# MobilePerfMonitor — Android / iOS 性能采集工具
 
-Android 通过 adb 读取系统性能数据；iOS 通过随工具提供的 MyPerfdogIOS 组件读取可用指标。Android 逐帧 `latency` 可用时读取 SurfaceFlinger 上屏时间戳，否则使用 `timestats` 聚合 FPS。CPU、GPU 和电池指标按设备权限尽力采集，界面会标明不可用或估算数据。
+Android 通过 adb 读取系统性能数据；iOS 通过随工具提供的 MobilePerfMonitorIOS 组件读取可用指标。Android 逐帧 `latency` 可用时读取 SurfaceFlinger 上屏时间戳，否则使用 `timestats` 聚合 FPS。CPU、GPU 和电池指标按设备权限尽力采集，界面会标明不可用或估算数据。
 
 ## 功能
 
@@ -30,7 +30,7 @@ Android 通过 adb 读取系统性能数据；iOS 通过随工具提供的 MyPer
 
 - Windows x64 用户可以直接解压[完整发行包](https://github.com/tpepublic/MobilePerfMonitor/releases/latest)运行。下载源码后，双击根目录的 `start_ui.bat` 自动准备环境并启动源码，或双击 `build_and_run.bat` 构建并启动 exe。首次准备组件需要联网，详见[项目首页](../README.md)。
 - Android 设备需要开启 USB 调试并授权。直接运行 Python 命令时，需要带 Tkinter 的 Python 3.7+，程序优先使用已准备好的 ADB，也可以通过 PATH 或 `--adb` 指定。
-- 源码构建的 iOS 采集组件位于 `runtime\MyPerfdogIOS`，旧版成品包的组件可与 `MyPerfdog.exe` 同级。直接运行主程序，不需要用户安装 Python、tidevice 或 pymobiledevice3。手机需已解锁并信任本机，电脑需有 Apple Mobile Device 驱动。启动采集时工具自动准备开发者镜像，再采集屏幕 FPS、整机 GPU 使用率、应用 CPU/物理内存及可用的电池数据；具体指标以设备返回的数据为准。iOS 17.0–17.3.1 在 Windows 上的隧道仍受系统权限和驱动限制，详见上游[连接说明](https://github.com/doronz88/pymobiledevice3/blob/master/docs/guides/ios17-tunnels.md)。
+- 源码构建的 iOS 采集组件位于 `runtime\MobilePerfMonitorIOS`，旧版成品包的组件可与 `MobilePerfMonitor.exe` 同级。直接运行主程序，不需要用户安装 Python、tidevice 或 pymobiledevice3。手机需已解锁并信任本机，电脑需有 Apple Mobile Device 驱动。启动采集时工具自动准备开发者镜像，再采集屏幕 FPS、整机 GPU 使用率、应用 CPU/物理内存及可用的电池数据；具体指标以设备返回的数据为准。iOS 17.0–17.3.1 在 Windows 上的隧道仍受系统权限和驱动限制，详见上游[连接说明](https://github.com/doronz88/pymobiledevice3/blob/master/docs/guides/ios17-tunnels.md)。
 - iOS 无线首次使用先通过 USB 信任电脑，手机和电脑接入同一局域网，在工具中选中 iPhone 并点击「无线连接」。工具会启用 Wi-Fi 连接并通过 USB 建立 iOS 17+ 开发者服务所需的 RemotePairing 记录；拔下 USB 后点击「刷新设备」，列表应显示「iOS 无线」。无线发现无需输入 IP。无线 FPS、GPU、CPU、内存和网络共用一条开发者连接，避免多个采样流互相断开。「无线连接」会先建立配对并验证开发者采集通道；若电脑 Wi-Fi 断开，即使手机保留 192.168.x.x 地址也无法无线采集。Windows 若始终发现不到无线设备，请检查 Apple Mobile Device 服务；Microsoft Store 的 Apple Devices 服务可能不向 usbmux 暴露无线设备，参见上游[安装说明](https://github.com/doronz88/pymobiledevice3/blob/master/docs/installation.md)。
 
 ## 快速开始
@@ -39,31 +39,31 @@ Android 通过 adb 读取系统性能数据；iOS 通过随工具提供的 MyPer
 
 ```bash
 # 0) 先诊断（shipping 版必做）：看哪些数据源可用
-python src/myperfdog.py --diag --pkg com.game.xxx
+python src/MobilePerfMonitor.py --diag --pkg com.game.xxx
 
 # 1) 原生桌面 UI 实时监控 —— 双击根目录的 start_ui.bat，或在命令行执行
-python src/myperfdog.py --ui
+python src/MobilePerfMonitor.py --ui
 #    打开后选择设备和应用，点「开始」；渲染图层和 FPS 数据源自动匹配。
-#    上次的选项会自动记住（myperfdog_config.json），下次启动自动填好。
+#    上次的选项会自动记住（MobilePerfMonitor_config.json），下次启动自动填好。
 #    （未连接设备也能打开 UI；连接后点设备下拉旁的刷新即可。）
 #    命令行预填（可选）：--pkg / --layer / --serial 会直接自动开始采集
-python src/myperfdog.py --pkg com.game.xxx --ui --window 300
-python src/myperfdog.py --layer "SurfaceView[...]#123" --ui --source latency   # 逐帧实时曲线
-python src/myperfdog.py --load examples/sample_session.json --ui                       # 演示回放（--demo）
+python src/MobilePerfMonitor.py --pkg com.game.xxx --ui --window 300
+python src/MobilePerfMonitor.py --layer "SurfaceView[...]#123" --ui --source latency   # 逐帧实时曲线
+python src/MobilePerfMonitor.py --load examples/sample_session.json --ui                       # 演示回放（--demo）
 
 # iOS：也可直接打开界面，从设备下拉列表中选择 iOS 设备与应用
-python src/myperfdog.py --ios --ui --serial YOUR_UDID --pkg com.example.game
+python src/MobilePerfMonitor.py --ios --ui --serial YOUR_UDID --pkg com.example.game
 
 # 2) 命令行采集 + 汇总
-python src/myperfdog.py --pkg com.game.xxx --duration 60 --out metrics.csv
+python src/MobilePerfMonitor.py --pkg com.game.xxx --duration 60 --out metrics.csv
 
 # 3) 停止采集后自动保存会话（JSON）→ 之后随时回放
 #    默认存于程序旁的 sessions 文件夹，也可以用 --save xxx.json 指定文件
-python src/myperfdog.py --load xxx.json --ui                       # 回放曲线（无需真机）
-python src/myperfdog.py --load xxx.json                            # 只看统计
+python src/MobilePerfMonitor.py --load xxx.json --ui                       # 回放曲线（无需真机）
+python src/MobilePerfMonitor.py --load xxx.json                            # 只看统计
 
 # 4) 自测
-python src/myperfdog.py --selftest
+python src/MobilePerfMonitor.py --selftest
 ```
 
 iOS 当前提供屏幕 FPS 采样，不能据此推导目标应用逐帧 Jank、BigJank 或精确总帧数；GPU 使用率是整机口径，内存是应用 `physFootprint`，与 Android PSS/RSS 不同。iOS 整机 CPU 使用率来自 Instruments `SystemCPUUsage.CPU_TotalLoad`，为全部核心合计百分比，可能超过 100%；应用 CPU 来自目标进程 `cpuUsage`。Network 来自 Instruments 按目标 PID 采集的收发字节增量，以实际采样间隔换算 KiB/s，网络空闲时显示 0。电池电流使用系统 `InstantAmperage`（mA），电压使用 `Voltage`（mV），放电功耗由两者相乘换算为 mW；这是整机电池口径，充电时不当作放电功耗。电池服务每秒可读，但硬件值可能更久才变化，曲线在此期间会保持平直。iOS 各核实时 CPU 频率、GPU 频率及线程 CPU 未从当前设备的 Instruments 数据源获取，图表会显示不可用说明。
@@ -144,7 +144,7 @@ iOS 当前提供屏幕 FPS 采样，不能据此推导目标应用逐帧 Jank、
 
 默认从设备采集。在「GPU 来源」中选择本地实时流，可读取[已授权的 PerfDogService 回调或独立采集器写入的 JSONL](ADRENO_COUNTERS.md#接收已有-perfdogservice-会话)。此时只有七项 GPU 计数器使用外部来源，FPS、CPU、GPU 频率和使用率等仍由原采集器记录。
 
-「打开文件」支持[导入 PerfDog 导出的 .pd 记录](ADRENO_COUNTERS.md#读取已有记录)，以纳秒为原始时间单位，另存 JSON 后回放。离线 `.db` 快照与其他时间单位可用命令行工具读取。MyPerfdog 不启动 PerfDog 测试。
+「打开文件」支持[导入 PerfDog 导出的 .pd 记录](ADRENO_COUNTERS.md#读取已有记录)，以纳秒为原始时间单位，另存 JSON 后回放。离线 `.db` 快照与其他时间单位可用命令行工具读取。MobilePerfMonitor 不启动 PerfDog 测试。
 
 勾选至少一项，选择「GPU 来源 → 设备直接采集（KGSL / Perfetto）」后点击「开始」。ARM64 [Adreno 650](ADRENO650.md) 和 [Adreno 730](ADRENO730.md) 优先启动内置 KGSL 采集服务，分别使用对应的事件表。连接成功后，来源显示为「GPU 来源 · KGSL」。手机端服务无需另装 APK。其他设备及 KGSL 首次出数前失败的会话继续探测 [Perfetto GPU 计数器](https://perfetto.dev/docs/data-sources/gpu)，按驱动公开的名称和单位匹配。
 
@@ -182,13 +182,13 @@ KGSL 已返回有效数据后若采集流中断，工具会在 0.5 秒后尝试�
 
 **检查读取状态**
 
-在工程目录执行 `python src/myperfdog.py --diag --serial 设备序列号`。KGSL 会报告试读窗口内返回的指标数。Adreno 730 还会报告硬件事件申请情况，18 个事件中含 1 个 ALWAYSON 计时事件和 17 个图表依赖。申请成功后仍需连续读到有效快照才能计算速率。Perfetto 在没有其他跟踪会话时试读 1.5 秒。试读期间保持画面更新，有助于区分空闲和读取失败。
+在工程目录执行 `python src/MobilePerfMonitor.py --diag --serial 设备序列号`。KGSL 会报告试读窗口内返回的指标数。Adreno 730 还会报告硬件事件申请情况，18 个事件中含 1 个 ALWAYSON 计时事件和 17 个图表依赖。申请成功后仍需连续读到有效快照才能计算速率。Perfetto 在没有其他跟踪会话时试读 1.5 秒。试读期间保持画面更新，有助于区分空闲和读取失败。
 
 **Adreno 730 的直接采集和试读会尝试启用设备级 `perfcounter` 开关。** 如果开关原来关闭且写入成功，服务退出时会尝试恢复原值。原值已启用或无法确定时不改动开关。请避免与其他 GPU 分析工具同时采集。Adreno 650 和外部数据源不执行这一步。
 
 Adreno 730 的 ALWAYSON 计时器发生复位或停滞时，工具自动使用手机启动时钟计算当前窗口的速率，硬件计时恢复后自动切回。除上述 AXI 处理外，业务事件复位时跳过依赖它的窗口读数。详见[计时复位的真机复测](ADRENO730.md#计时复位的真机复测)。
 
-在 `myperfdog.log` 或保存会话的 `kgsl_startup.perfcounter` 中查看初值、写入时的打开结果、写入返回值、关闭结果和回读值。各阶段单独保留错误码。写入结果为 1 表示写入一个字节，0 表示短写，-1 表示写入调用失败，`null` 表示未执行。写入成功后仍要对照回读值和硬件读数。恢复操作另记为 `perfcounter_restore`，强制终止进程时不保证执行。
+在 `MobilePerfMonitor.log` 或保存会话的 `kgsl_startup.perfcounter` 中查看初值、写入时的打开结果、写入返回值、关闭结果和回读值。各阶段单独保留错误码。写入结果为 1 表示写入一个字节，0 表示短写，-1 表示写入调用失败，`null` 表示未执行。写入成功后仍要对照回读值和硬件读数。恢复操作另记为 `perfcounter_restore`，强制终止进程时不保证执行。
 
 如果本工具临时启动的高通采集进程报告 `IOCTL_KGSL_PERFCOUNTER_READ` 返回 `EPERM`，诊断会提示“高通驱动拒绝读取 GPU 硬件计数器”，优先显示开关操作的实际错误码。实时采集遇到连续全零且确认本次进程被拒绝时，会结束本次 Perfetto GPU 采样，其余指标继续工作。单凭全零无法判定权限被拒，工具会继续等待。
 
@@ -210,8 +210,9 @@ $clang = Join-Path $env:ANDROID_SDK_ROOT 'ndk\28.2.13676358\toolchains\llvm\preb
 - **设备 / 应用选择**：左侧下拉列出 adb 设备和设备上的三方应用（也可手动输入包名）；点击「开始」时，若应用不在前台则通过 adb ActivityManager 启动，再自动排除启动页图层并选择渲染图层及 FPS 数据源
 - **无线连接**：选中 USB 设备后点「无线连接」，工具从手机 Wi-Fi 接口自动获取地址并按需开启 adb TCP 5555；USB 与无线同时在线时优先使用选中的连接。启动采集前会核对设备序列号，断线后会重试一次。没有 USB 时先尝试上次无线地址，再通过 ADB mDNS 自动发现已配对设备，无需输入 IP。自动连接会核对硬件序列号，避免误切换到另一台手机；首次无线调试仍需手机完成系统配对。采集中 USB 断开时自动保存，并每 10 秒尝试发现同一设备、恢复采集。mDNS 不可用且没有可用的历史无线地址时，需要先接一次 USB
 - **自动进入游戏**：选择包名后点击「开始」，工具会在 USB 或已连接的无线 adb 设备上自动启动未处于前台的游戏，并最多等待 60 秒寻找实际渲染图层及进程；仅有残留启动页图层、没有目标进程时不开始空采集。若屏幕熄灭或锁定，需先在设备上手动唤醒并解锁
-- **录制目录**　默认构建在工程根目录生成 `MyPerfdog.exe`。停止采集后，完整 JSON 会话自动写入同级的 `sessions`，不受启动时工作目录的影响。左侧「打开目录」可查看文件，导出 CSV 和选中区间时也默认打开这里。手动选择的其他数据目录仍会保留。
-- **记住上次选项**　源码版和构建版共用程序目录的 `myperfdog_config.json`，下次启动会回填设备、应用、采样周期和图表布局。图层与数据源每次重新检测。
+- **录制目录**　默认构建在工程根目录生成 `MobilePerfMonitor.exe`。停止采集后，完整 JSON 会话自动写入同级的 `sessions`，不受启动时工作目录的影响。左侧「打开目录」可查看文件，导出 CSV 和选中区间时也默认打开这里。手动选择的其他数据目录仍会保留。
+- **记住上次选项**　源码版和构建版共用程序目录的 `MobilePerfMonitor_config.json`。首次升级时，如果新配置不存在，程序会读取旧配置，保留设备、应用、采样周期和图表布局。后续保存使用新文件名。图层与数据源每次重新检测。
+- **运行日志**　程序目录中的 `MobilePerfMonitor.log` 记录运行情况，`ui_error.log` 记录界面异常。
 - 每次点击「开始」生成独立会话文件；点击「停止」或切换录制时自动保存已有数据
 - 启动后直接显示**原生桌面窗口**，不启动浏览器；`--port`/`--no-browser` 仅为兼容旧脚本保留
 - 左侧可查看 FPS、三项每帧指标、整机 CPU、GPU 使用率、电池功率、电压、电流、三类温度、应用 PSS/RSS 和热点线程。区间统计在对应图表内显示。
@@ -259,7 +260,7 @@ $clang = Join-Path $env:ANDROID_SDK_ROOT 'ndk\28.2.13676358\toolchains\llvm\preb
 
 ## REA 对照
 
-此前使用 [REA](https://github.com/morluto/rea) 只读检查本机 PerfDog 缓存数据库的表结构和少量指标列。此次再依据 [PerfDog 的 Android 指标说明](https://www.cnblogs.com/wetest/p/14105138.html)核对：MyPerfdog 已覆盖 FPS/帧时间、应用与整机 CPU、各核频率/使用率、PSS/Swap PSS/VSS/内存分类、GPU 使用率/频率、电池电流/电压/功耗和 CPU/GPU/电池温度；运行时不依赖 PerfDog 或 REA。采集源与窗口不同，数值不保证一致。
+此前使用 [REA](https://github.com/morluto/rea) 只读检查本机 PerfDog 缓存数据库的表结构和少量指标列。此次再依据 [PerfDog 的 Android 指标说明](https://www.cnblogs.com/wetest/p/14105138.html)核对：MobilePerfMonitor 已覆盖 FPS/帧时间、应用与整机 CPU、各核频率/使用率、PSS/Swap PSS/VSS/内存分类、GPU 使用率/频率、电池电流/电压/功耗和 CPU/GPU/电池温度；运行时不依赖 PerfDog 或 REA。采集源与窗口不同，数值不保证一致。
 
 小米 12 Pro 的 `dumpsys netstats` 默认是较粗的历史桶；主动 `--poll` 后同一桶的累计字节会更新，因此可按前后两次累计值计算应用 UID 的秒级速率。设备不开放 UID 统计时，Network 显示不可用。GPU 频率等受系统权限限制时也会显示不可读。
 

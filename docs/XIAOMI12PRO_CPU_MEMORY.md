@@ -1,6 +1,6 @@
 # 小米 12 Pro 的 CPU 温度与整机可用内存校准
 
-**本机对照支持用 `cpuss-0` 读取 CPU 温度，用 `(MemFree + Cached) // 1024` MiB 计算整机可用内存。** MyPerfdog 版本 `c97da520` 已加入两项读数。原来的最高温与内核 MemAvailable 继续独立保留。
+**本机对照支持用 `cpuss-0` 读取 CPU 温度，用 `(MemFree + Cached) // 1024` MiB 计算整机可用内存。** MobilePerfMonitor 版本 `c97da520` 已加入两项读数。原来的最高温与内核 MemAvailable 继续独立保留。
 
 [发布版每秒采样的第二次对照](XIAOMI12PRO_CPU_MEMORY_REPEAT.md)中，CPU 温度平均高 0.81°C，整机可用内存平均少 1.00 MiB。下文是首轮高频校准的结果，两轮取样条件不同。
 

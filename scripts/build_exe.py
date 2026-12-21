@@ -15,10 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "MobilePerfMonitor-v1.0.0-windows-x64.zip"
 URL = "https://github.com/tpepublic/MobilePerfMonitor/releases/download/v1.0.0/" + PACKAGE
 PACKAGE_SHA256 = "dd21a8181b14d5104546164ab70377c21e42eb0c471d85654d72fd94c6045f7c"
-# The prebuilt helper is only valid for this exact version of src/ios_helper.py.
-IOS_SHA256 = "03f07d4b849e381b1b54d420dc203f7ff3c72dfa3c6acd6b4bec8eb9fd6b1c00"
+# v1.0.0 still uses the original names. Its collector is compatible with the
+# renamed source below because the desktop passes both sets of transport keys.
+V1_IOS_DIR = "MyPerfdogIOS"
+V1_IOS_SHA256 = "03f07d4b849e381b1b54d420dc203f7ff3c72dfa3c6acd6b4bec8eb9fd6b1c00"
+IOS_SHA256 = "7f4508ec9ce56eabeb7e1dbbfa804d66e47ace8ecddab2264afad7e42d4da1e8"
+IOS_DIR = "MobilePerfMonitorIOS"
 ADB = ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
-IOS = ("MyPerfdogIOS.exe", "_internal/python3.dll", "_internal/base_library.zip",
+IOS = (IOS_DIR + ".exe", "_internal/python3.dll", "_internal/base_library.zip",
        "_internal/pymobiledevice3/__main__.py",
        "_internal/pytun_pmd3/wintun/bin/amd64/wintun.dll")
 
@@ -58,12 +62,13 @@ def has_files(directory, names):
 
 def prepare_runtime(build):
     runtime = build / "runtime"
-    helper = runtime / "MyPerfdogIOS"
+    helper = runtime / IOS_DIR
     stamp = helper / ".source-sha256"
     source = (ROOT / "src/ios_helper.py").read_bytes().replace(b"\r\n", b"\n")
     wanted = hashlib.sha256(source).hexdigest()
     installed = stamp.read_text(encoding="ascii").strip() if stamp.exists() else IOS_SHA256
-    need_ios = installed != wanted or not has_files(helper, IOS)
+    compatible = installed == wanted or (installed == V1_IOS_SHA256 and wanted == IOS_SHA256)
+    need_ios = not compatible or not has_files(helper, IOS)
     need_adb = not has_files(runtime, ADB)
     use_prebuilt = need_ios and wanted == IOS_SHA256
     (build / "sessions").mkdir(parents=True, exist_ok=True)
@@ -76,8 +81,12 @@ def prepare_runtime(build):
                 if member.is_dir() or not member.filename.startswith("MobilePerfMonitor/"):
                     continue
                 name = member.filename.split("/", 1)[1]
-                if not ((need_adb and name in ADB) or name.startswith("LICENSES/") or
-                        (use_prebuilt and name.startswith("MyPerfdogIOS/"))):
+                if use_prebuilt and name.startswith(V1_IOS_DIR + "/"):
+                    relative = name.split("/", 1)[1]
+                    if relative == V1_IOS_DIR + ".exe":
+                        relative = IOS[0]
+                    name = IOS_DIR + "/" + relative
+                elif not ((need_adb and name in ADB) or name.startswith("LICENSES/")):
                     continue
                 target = runtime / name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -94,7 +103,7 @@ def prepare_runtime(build):
     if not has_files(runtime, ADB) or not has_files(helper, IOS):
         raise RuntimeError("Incomplete Android or iOS runtime in %s" % runtime)
     if need_ios:
-        stamp.write_text(wanted, encoding="ascii")
+        stamp.write_text(V1_IOS_SHA256 if use_prebuilt else wanted, encoding="ascii")
     sample = "examples/sample_session.json"
     if build != ROOT and (not (build / sample).is_file() or
                           (ROOT / sample).read_bytes() != (build / sample).read_bytes()):
@@ -128,12 +137,12 @@ def main():
     # Leave the last usable executable in place until the whole build succeeds.
     subprocess.check_call([build_python(build), "-m", "PyInstaller", "--noconfirm", "--log-level=WARN",
                            "--distpath", str(staging), "--workpath", str(work),
-                           str(ROOT / "packaging/myperfdog.spec")])
+                           str(ROOT / "packaging/MobilePerfMonitor.spec")])
     prepare_runtime(build)
     try:
-        (staging / "MyPerfdog.exe").replace(build / "MyPerfdog.exe")
+        (staging / "MobilePerfMonitor.exe").replace(build / "MobilePerfMonitor.exe")
     except PermissionError:
-        raise RuntimeError("Close MyPerfdog.exe and retry. The previous EXE is still in place.")
+        raise RuntimeError("Close MobilePerfMonitor.exe and retry. The previous EXE is still in place.")
 
 
 if __name__ == "__main__":

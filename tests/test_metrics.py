@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 import gpu_counters as gpu
-import myperfdog as app
+import MobilePerfMonitor as app
 from tools import verify_adreno
 
 

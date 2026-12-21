@@ -48,8 +48,8 @@ $graphics.DrawLines($chartPen, $points)
 $graphics.FillEllipse($accent, 309, 167, 36, 36)
 $graphics.Dispose()
 
-$pngPath = Join-Path $iconDir 'myperfdog.png'
-$icoPath = Join-Path $iconDir 'myperfdog.ico'
+$pngPath = Join-Path $iconDir 'MobilePerfMonitor.png'
+$icoPath = Join-Path $iconDir 'MobilePerfMonitor.ico'
 $bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
 
 $sizes = @(16, 24, 32, 48, 64, 128, 256)

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import android_sampler as sampler
-import myperfdog as app
+import MobilePerfMonitor as app
 
 
 def hub(keys, source="latency", running=True):

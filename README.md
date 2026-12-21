@@ -2,23 +2,23 @@
 
 通过 USB 或 Wi-Fi 观察 Android 和 iOS 应用的帧率、CPU、GPU、内存、温度和网络流量。可在时间轴上标记测试步骤，框选区间查看统计数据，也可以回放 JSON 会话或导出 CSV。
 
-桌面程序沿用 MyPerfdog 的窗口标题和文件名。Android 优先读取 SurfaceFlinger 逐帧时间戳，必要时使用聚合统计。iOS 的 FPS 来自屏幕级采样，无法直接计算目标应用的逐帧卡顿。
+Android 优先读取 SurfaceFlinger 逐帧时间戳，必要时使用聚合统计。iOS 的 FPS 来自屏幕级采样，无法直接计算目标应用的逐帧卡顿。
 
 ## Windows x64 快速开始
 
-**只想使用**　从 [Releases](https://github.com/tpepublic/MobilePerfMonitor/releases/latest) 下载名称以 `windows-x64.zip` 结尾的成品包，完整解压到可写目录，双击 `MyPerfdog.exe`。请保留随包提供的运行组件。
+**只想使用**　从 [Releases](https://github.com/tpepublic/MobilePerfMonitor/releases/latest) 下载名称以 `windows-x64.zip` 结尾的成品包，完整解压到可写目录，双击根目录的主程序。当前源码生成 `MobilePerfMonitor.exe`，v1.0.0 发行包仍使用旧文件名。请保留随包提供的运行组件。
 
 **想改代码**　用 Git 克隆仓库，或者用 GitHub 的 **Code → Download ZIP** 下载并解压源码。在根目录选择一个入口。
 
 | 入口 | 用途 |
 | --- | --- |
-| 双击 [start_ui.bat](start_ui.bat) | 直接运行当前源码。改完 `src/myperfdog.py`，关掉窗口再双击就能看效果 |
+| 双击 [start_ui.bat](start_ui.bat) | 直接运行当前源码。改完 `src/MobilePerfMonitor.py`，关掉窗口再双击就能看效果 |
 | 双击 [build_and_run.bat](build_and_run.bat) | 构建并启动新 exe。构建前请先关闭正在运行的同目录旧版 |
-| 运行 `.\scripts\build_exe.bat` | 只构建。生成的 `MyPerfdog.exe` 直接放在工程根目录 |
+| 运行 `.\scripts\build_exe.bat` | 只构建。生成的 `MobilePerfMonitor.exe` 直接放在工程根目录 |
 
 首次运行需要联网。脚本优先使用带 Tkinter 的 Python 3.7+，缺少时自动下载并校验独立的 [Windows Python](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215)。ADB、配套 DLL 和 iOS 组件会自动备好。构建时如果缺少 PyInstaller，脚本会在独立虚拟环境中安装。无需修改系统 PATH。
 
-**录制文件**　点击「停止」后，完整会话会自动保存到 `MyPerfdog.exe` 同级的 `sessions` 文件夹。点击「打开目录」可直接查看。源码版与构建版共用这个目录，重新构建会保留已有记录。
+**录制文件**　点击「停止」后，完整会话会自动保存到 `MobilePerfMonitor.exe` 同级的 `sessions` 文件夹。点击「打开目录」可直接查看。源码版与构建版共用这个目录，重新构建会保留已有记录。
 
 没有手机时可以运行 `.\start_ui.bat --demo`，用模拟会话查看三项每帧指标。演示只需要 Python 和 Tkinter。
 
@@ -55,7 +55,7 @@ Android 默认按手机整秒统计 FPS，在同一个时间基准上记录电�
 ## 测试
 
 ```powershell
-python src/myperfdog.py --selftest
+python src/MobilePerfMonitor.py --selftest
 python -m unittest discover -s tests -v
 ```
 
@@ -65,4 +65,4 @@ python -m unittest discover -s tests -v
 
 只改主程序时，后续构建复用本地组件，保留配置和会话。修改 `src/ios_helper.py` 后，脚本会调用 [build_ios_helper.ps1](scripts/build_ios_helper.ps1) 重新构建 iOS 组件，首次需要联网安装依赖。手动指定 Python 3.10+ 时可设置 `IOS_BUILD_PYTHON`。
 
-把构建好的程序复制到别处时，请同时复制 `MyPerfdog.exe` 和 `runtime` 文件夹，如需演示可带上 `examples`。默认录制目录随程序移动。分享程序时请排除 `sessions`、个人配置和日志。
+把构建好的程序复制到别处时，请同时复制 `MobilePerfMonitor.exe` 和 `runtime` 文件夹，如需演示可带上 `examples`。默认录制目录随程序移动。分享程序时请排除 `sessions`、个人配置和日志。

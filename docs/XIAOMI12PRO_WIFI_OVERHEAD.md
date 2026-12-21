@@ -1,6 +1,6 @@
 # 小米 12 Pro 的 WiFi 采集开销
 
-2026-12-18 · MyPerfdog 桌面版 · 1 秒采样 · Android 14 / HyperOS OS1.0.12.0.ULBCNXM · Adreno 730
+2026-12-18 · MobilePerfMonitor 桌面版 · 1 秒采样 · Android 14 / HyperOS OS1.0.12.0.ULBCNXM · Adreno 730
 
 ## 结论
 

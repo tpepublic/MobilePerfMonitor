@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import gpu_counters as gpu
 import kgsl
-import myperfdog as app
+import MobilePerfMonitor as app
 
 
 def packet(ms, **events):

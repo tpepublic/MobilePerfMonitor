@@ -22,7 +22,7 @@ import uuid
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS.parent / "src"))
 import gpu_counters as gpu
-from myperfdog import default_adb, parse_gpu_output
+from MobilePerfMonitor import default_adb, parse_gpu_output
 
 
 def build(ndk, out, arm32):

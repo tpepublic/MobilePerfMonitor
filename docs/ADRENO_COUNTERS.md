@@ -89,7 +89,7 @@
 
 合并试读时，GPU 忙碌度为 46.1%，返回 7 组共 49 个值。七次单项共返回 54 个值。八轮共完成 5,198 次绘制，每轮均确认当轮高通采集器的 `PERFCOUNTER_READ` 返回 `EPERM`。103 个零值只用于诊断，均未作为有效性能读数。忙碌度取自独立的 `gpubusy` 采样窗口，仅用于确认负载。ID 来自设备描述符，不应硬编码到其他机型。
 
-另一次直接使用 MyPerfdog 实时采集线程的 7 秒对照中，离屏完成 1,170 次绘制，原始流收到 9 组全零值，向图表提交的样本数为 0。ARM32、ARM64 独立 KGSL 探针在负载前和负载中均可申请事件，在读值时均被拒绝。
+另一次直接使用 MobilePerfMonitor 实时采集线程的 7 秒对照中，离屏完成 1,170 次绘制，原始流收到 9 组全零值，向图表提交的样本数为 0。ARM32、ARM64 独立 KGSL 探针在负载前和负载中均可申请事件，在读值时均被拒绝。
 
 ### Vulkan 对照读到了什么
 
@@ -116,7 +116,7 @@ python tools/verify_adreno.py --serial 设备序列号 --ndk $ndk --individual -
 
 ## 数据在哪一步丢失
 
-MyPerfdog 通过 ADB 在手机上临时运行[启动器](../tools/gpu_counter_producer.c)，由手机的 `libgpudataproducer.so` 向 Perfetto 注册 `gpu.counters`。系统可以返回计数器的名称和编号，但高通采集进程读取数值时收到 `IOCTL_KGSL_PERFCOUNTER_READ` 的 `errno 1`。项目没有把这批零值写成性能数据。
+MobilePerfMonitor 通过 ADB 在手机上临时运行[启动器](../tools/gpu_counter_producer.c)，由手机的 `libgpudataproducer.so` 向 Perfetto 注册 `gpu.counters`。系统可以返回计数器的名称和编号，但高通采集进程读取数值时收到 `IOCTL_KGSL_PERFCOUNTER_READ` 的 `errno 1`。项目没有把这批零值写成性能数据。
 
 | 检查 | 实测结果 |
 | --- | --- |
@@ -195,7 +195,7 @@ MyPerfdog 通过 ADB 在手机上临时运行[启动器](../tools/gpu_counter_pr
 
 ### 读取已有记录
 
-在 MyPerfdog 中点「打开文件」，选择包含 GPU 采样的 `.pd` 记录。界面按本机桌面示例的纳秒时间轴导入，在数据目录创建一份单独的 `PerfDog_GPU_*.json` 回放文件。后续标签和区间标记只写入这份副本。不同版本如使用了其他时间单位，请用下方的命令行工具指定。没有能确认的目标数据时不会创建空白会话。
+在 MobilePerfMonitor 中点「打开文件」，选择包含 GPU 采样的 `.pd` 记录。界面按本机桌面示例的纳秒时间轴导入，在数据目录创建一份单独的 `PerfDog_GPU_*.json` 回放文件。后续标签和区间标记只写入这份副本。不同版本如使用了其他时间单位，请用下方的命令行工具指定。没有能确认的目标数据时不会创建空白会话。
 
 [只读工具](../tools/read_perfdog_gpu.py)不启动服务，不连接手机。支持本次检查的两种桌面格式。它只读取 `.pd` 中的 `frame.data`，或读取稳定的 SQLite `.db` 快照中的 `DynamicData` 数值和分组描述。发现非空的事务日志时会停止，避免漏读未合并的样本。不要删除事务日志。内部格式可能随版本变化。
 
@@ -206,19 +206,19 @@ $record = 'D:\Captures\session.pd'
 python tools/read_perfdog_gpu.py $record --csv gpu-raw.csv
 ```
 
-CSV 保留原始时间、分组、键、单位、数值及 `sample_count`。缺失的单位只会从相同分组的唯一描述补全。不会用样本数作除数，也不会把缺失的读数补成零。名称与单位能确认时可生成 MyPerfdog v2 会话。时间单位需显式指定，支持 `ns`、`us`、`ms`、`s`。下例假设已确认时间为纳秒，与本机桌面示例的帧时间一致。其他来源需要核对实际时间间隔。
+CSV 保留原始时间、分组、键、单位、数值及 `sample_count`。缺失的单位只会从相同分组的唯一描述补全。不会用样本数作除数，也不会把缺失的读数补成零。名称与单位能确认时可生成 MobilePerfMonitor v2 会话。时间单位需显式指定，支持 `ns`、`us`、`ms`、`s`。下例假设已确认时间为纳秒，与本机桌面示例的帧时间一致。其他来源需要核对实际时间间隔。
 
 ```powershell
 python tools/read_perfdog_gpu.py $record --json gpu-replay.json --time-unit ns
-.\MyPerfdog.exe --load gpu-replay.json --ui
+.\MobilePerfMonitor.exe --load gpu-replay.json --ui
 ```
 
 ### 接收已有 PerfDogService 会话
 
-MyPerfdog 的「GPU 来源」默认使用设备上的 Perfetto。若已有经过授权的 SDK 测试脚本，可复用其回调。桌面客户端不会自行创建下例的文件。此功能不会登录、选择付费分组、启动录制或改变设备权限。
+MobilePerfMonitor 的「GPU 来源」默认使用设备上的 Perfetto。若已有经过授权的 SDK 测试脚本，可复用其回调。桌面客户端不会自行创建下例的文件。此功能不会登录、选择付费分组、启动录制或改变设备权限。
 
 1. 把项目根目录加入 Python 导入路径。在原脚本已有的 `device` 和 `test` 创建后，按下方示例注册回调。每次使用一个新的文件名。保留脚本原来的分组选择和测试生命周期。
-2. 在 MyPerfdog 中选中同一台 Android 设备，打开「GPU 来源 → 选择本地 GPU 实时流」，选择正在写入的 `.jsonl` 文件，然后点「开始」。只接收打开之后追加的完整行。也可使用 `.\MyPerfdog.exe --ui --gpu-feed D:\Captures\gpu-new.jsonl`。
+2. 在 MobilePerfMonitor 中选中同一台 Android 设备，打开「GPU 来源 → 选择本地 GPU 实时流」，选择正在写入的 `.jsonl` 文件，然后点「开始」。只接收打开之后追加的完整行。也可使用 `.\MobilePerfMonitor.exe --ui --gpu-feed D:\Captures\gpu-new.jsonl`。
 3. 打开 GPU 图表查看样本。没有数据的项保留为空。停止后可在「GPU 来源」切回设备直接采集。每次重新打开程序默认使用设备采集。
 
 ```python
@@ -272,6 +272,6 @@ if rows:
 
 ## 如何区分试读与旁观
 
-- 运行 `python src/myperfdog.py --diag` 可验证本项目选中的数据源、匹配项数和实际读数。试读会使用临时采集进程，建议在其他性能测试结束后单独运行。
+- 运行 `python src/MobilePerfMonitor.py --diag` 可验证本项目选中的数据源、匹配项数和实际读数。试读会使用临时采集进程，建议在其他性能测试结束后单独运行。
 - 运行 `python tools/observe_gpu.py --seconds 30` 可只读记录手机上的 GPU 采集状态变化。多条 ADB 连接时加 `--serial 设备序列号`。省略 `--seconds` 时只读取一次。脚本不会启动 PerfDog、注册采集器、创建跟踪、写设备开关或读取游戏内容。
 - 对比空闲与出现曲线时的输出。`sessions` 为系统全部 Perfetto 会话数，`registered` 为可见的 GPU Counter 数据源。`kgsl_fd` 表示相应服务是否持有可见的 KGSL 设备句柄，`libs` 只列出匹配的 GPU 库。会话或库的出现只能提供线索，不能证明读取成功。短暂的句柄也可能在两次检查之间关闭。`unknown` 表示未能确认。

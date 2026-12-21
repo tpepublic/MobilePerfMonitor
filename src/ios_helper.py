@@ -1,4 +1,4 @@
-"""Bundled pymobiledevice3 CLI for MyPerfdog's iOS collector."""
+"""Bundled pymobiledevice3 CLI for MobilePerfMonitor's iOS collector."""
 
 import json
 import os
@@ -98,7 +98,7 @@ async def monitor_all(serial, bundle_id, initial_pid, interval_ms):
 
 
 if __name__ == "__main__":
-    if os.environ.get("MYPERFDOG_IOS_TRANSPORT") == "mobdev2":
+    if os.environ.get("MOBILEPERFMONITOR_IOS_TRANSPORT") == "mobdev2":
         # CoreDeviceProxy accepts a connection over Wi-Fi lockdown but closes
         # when tunnel establishment starts. Use the paired RemotePairing Wi-Fi
         # service for the developer tunnel instead.
@@ -108,7 +108,7 @@ if __name__ == "__main__":
 
         async def wifi_tunnel_provider(serial=None, autopair=True,
                                        remotepairing_fallback=True):
-            if os.environ.get("MYPERFDOG_IOS_DEBUG"):
+            if os.environ.get("MOBILEPERFMONITOR_IOS_DEBUG"):
                 print("RemotePairing tunnel search: %r" % serial, file=sys.stderr,
                       flush=True)
             services = await tunnel_service.get_remote_pairing_tunnel_services(
@@ -124,7 +124,7 @@ if __name__ == "__main__":
         import argparse
         import asyncio
 
-        parser = argparse.ArgumentParser(prog="MyPerfdogIOS monitor-all")
+        parser = argparse.ArgumentParser(prog="MobilePerfMonitorIOS monitor-all")
         parser.add_argument("--udid", required=True)
         parser.add_argument("--bundle-id", required=True)
         parser.add_argument("--pid", default="0")
