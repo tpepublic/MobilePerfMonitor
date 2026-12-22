@@ -45,6 +45,18 @@ def switch_line(stage="enable", **kwargs):
 
 
 class KgslTests(unittest.TestCase):
+    def test_reset_interrupts_only_polygon_window(self):
+        for make in (packet, a730):
+            samples = [make(1000 + i * 500, input_prims=v, cp=100*i)
+                       for i,v in enumerate((200, 1000, 10, 10, 310))]
+            timing = {}
+            windows = list(kgsl.windows(kgsl.snapshots(samples), lambda: 1, timing))
+            self.assertEqual(windows, [(2000, {"gpu_cycles_per_s": 200}),
+                                       (3000, {"gpu_cycles_per_s": 200, kgsl.POLYGON_RATE: 300})])
+            self.assertEqual(timing["polygon_window_ms"], 1000)
+        for profile in kgsl.PROFILES:
+            self.assertEqual(kgsl.requested_events([kgsl.POLYGON_RATE], profile), {"input_prims"})
+
     def test_live_kgsl_reconnect_rebaselines_and_limits_attempts(self):
         key = "gpu_cycles_per_s"
         hub = app.CollectorHub("latency", "", "", 1, 60, "adb", "test")
@@ -134,7 +146,7 @@ class KgslTests(unittest.TestCase):
             self.assertEqual(kgsl.requested_events([kgsl.READ_RATE], model), {"axi0", "axi1"})
             remaining = set(gpu.METRICS) - {kgsl.READ_RATE}
             self.assertFalse(kgsl.requested_events(remaining, model) & {"axi0", "axi1"})
-        for selected in ({ps}, {kgsl.READ_RATE}, {"gpu_fragments_shaded_per_s"},
+        for selected in ({ps}, {kgsl.READ_RATE}, {kgsl.POLYGON_RATE}, {"gpu_fragments_shaded_per_s"},
                          {"gpu_texture_read_bytes_per_s", "gpu_tex_l1_miss_pct"}):
             service = gpu.GpuCounters("adb", "chosen", metrics=selected)
             service._call = Mock()
@@ -165,13 +177,14 @@ class KgslTests(unittest.TestCase):
         self.assertTrue(kgsl.supported(b"arm64-v8a\nAdreno730v2"))
         self.assertTrue(kgsl.supported(b"arm64-v8a\nAdreno730"))
         self.assertIn(b"init A730v1", blob)
+        self.assertIn(b"input_prims", blob)
         self.assertIn(b"/sys/class/kgsl/kgsl-3d0/perfcounter", blob)
         for info in (b"arm64-v8a\nAdreno740v2", b"armeabi-v7a\nAdreno650",
                      b"arm64-v8a\nAdreno7300", b"arm64-v8a\nAdreno730v", b""):
             self.assertFalse(kgsl.supported(info))
 
-    def test_730_hardware_time_seven_metrics_and_device_timestamp(self):
-        delta = dict(cp=120, pixels=53, vs_full=2, vs_efu=3, bv_vs_full=5, bv_vs_efu=7,
+    def test_730_hardware_time_all_metrics_and_device_timestamp(self):
+        delta = dict(cp=120, pixels=53, input_prims=1234, vs_full=2, vs_efu=3, bv_vs_full=5, bv_vs_efu=7,
                      fs_full=11, fs_half=13, fs_efu=17, axi0=31, axi1=37, tp=41, cmp=43,
                      misses=1, requests=10, bv_misses=24, bv_requests=90, always=9_600_000)
         self.assertEqual(set(delta), kgsl.RAW_730)
@@ -183,12 +196,12 @@ class KgslTests(unittest.TestCase):
         rows = list(kgsl.snapshots((bytes([x]) for x in data), info))
         self.assertEqual(info["source"], kgsl.SOURCE_730)
         self.assertEqual(info["max_errno"], 13)
-        self.assertEqual(len(info["get_errno"]), 18)
+        self.assertEqual(len(info["get_errno"]), 19)
         self.assertEqual(set(kgsl.available(rows[0][1])), set(gpu.METRICS))
         self.assertEqual(list(kgsl.windows(rows, lambda: 0.5)), [(1510, dict(
             gpu_cycles_per_s=240, gpu_fragments_shaded_per_s=106, gpu_vs_instructions_per_s=136,
             gpu_ps_instructions_per_s=174, gpu_tex_l1_miss_pct=25, gpu_read_bytes_per_s=4352,
-            gpu_texture_read_bytes_per_s=5376))])
+            gpu_texture_read_bytes_per_s=5376, gpu_preclipped_polygons_per_s=2468))])
 
     def test_730_partial_get_uses_boot_clock_only_for_elapsed_time(self):
         missing = {"always", "bv_vs_full", "bv_misses", "cmp", "cp"}
@@ -197,7 +210,7 @@ class KgslTests(unittest.TestCase):
         data += a730(1000, **dict.fromkeys(keys, 0)) + a730(1500, **dict.fromkeys(keys, 3))
         rows = list(kgsl.snapshots([data]))
         valid = {"gpu_ps_instructions_per_s": 42, "gpu_fragments_shaded_per_s": 6,
-                 "gpu_read_bytes_per_s": 384}
+                 "gpu_read_bytes_per_s": 384, kgsl.POLYGON_RATE: 6}
         self.assertEqual(set(kgsl.available(rows[0][1])), set(valid))
         self.assertEqual(list(kgsl.windows(rows, lambda: 0.5)), [(1500, valid)])
 
@@ -317,7 +330,7 @@ class KgslTests(unittest.TestCase):
         self.assertIn("本窗口有值 1 项", worker.diagnose())
         self.assertEqual(worker.kgsl_startup["timing"]["axi_coverage_pct"], 100)
 
-    def test_intermediate_reads_match_all_seven_full_rate_counters(self):
+    def test_intermediate_reads_match_all_full_rate_counters(self):
         # Start above the exact integer range of a double. No counter
         # other than both GBIF channels and the timer travels at 16 Hz.
         base = 2**59
@@ -487,7 +500,7 @@ class KgslTests(unittest.TestCase):
         worker._chunks = lambda _, **kw: [init730(), b"error read 1\n"]
         worker._discover = lambda _: (None, {})
         description = worker.diagnose()
-        for label in ("Adreno 730", "事件申请 18/18", "ALWAYSON", "EPERM"):
+        for label in ("Adreno 730", "事件申请 19/19", "ALWAYSON", "EPERM"):
             self.assertIn(label, description)
         self.assertIsNone(worker.source)
         self.assertEqual(worker.names, {})
@@ -497,8 +510,8 @@ class KgslTests(unittest.TestCase):
         worker._denial_note = lambda: gpu.KGSL_DENIED
         description = worker.diagnose()
         self.assertEqual(description.count("EPERM"), 1)
-        self.assertIn("18/18", description)
-        self.assertIn("gpu.counters 匹配 1/7", description)
+        self.assertIn("19/19", description)
+        self.assertIn("gpu.counters 匹配 1/8", description)
 
     def test_730_open_denial_does_not_hide_later_get_or_read(self):
         denied = switch_line(before=-1, before_errno=13, open_errno=13, write_result=-1,
@@ -622,7 +635,7 @@ class KgslTests(unittest.TestCase):
                 list(kgsl.snapshots([data]))
 
     def test_split_stream_unsigned_baselines_and_all_metrics(self):
-        raw = dict(cp=55, quads=17, vs_full=3, vs_efu=2, fs_full=11, fs_half=7, fs_efu=1,
+        raw = dict(cp=55, quads=17, input_prims=123, vs_full=3, vs_efu=2, fs_full=11, fs_half=7, fs_efu=1,
                    requests=80, misses=16, axi0=123, axi1=321, tp=16, cmp0=12, cmp1=2)
         base = 2**64 - 10000
         data = packet(30000, **dict.fromkeys(raw, base))
@@ -633,7 +646,7 @@ class KgslTests(unittest.TestCase):
         self.assertEqual(values, dict(gpu_cycles_per_s=110, gpu_fragments_shaded_per_s=136,
                                       gpu_vs_instructions_per_s=10, gpu_ps_instructions_per_s=31,
                                       gpu_tex_l1_miss_pct=20, gpu_read_bytes_per_s=28416,
-                                      gpu_texture_read_bytes_per_s=1920))
+                                      gpu_texture_read_bytes_per_s=1920, gpu_preclipped_polygons_per_s=246))
         self.assertEqual(set(values), set(gpu.METRICS))
         self.assertEqual(set(kgsl.available(raw)), set(gpu.METRICS))
 

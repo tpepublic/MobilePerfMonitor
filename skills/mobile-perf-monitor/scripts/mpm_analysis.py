@@ -160,6 +160,7 @@ def measurements(app, meta, s, inside, rel, focus, top, notes):
         field("gpu_MHz", "gpu_freq")
         if detail:
             field("gpu_busy_ms_per_frame", "gpu_busy_ms_per_frame")
+        field("gpu_triangles_per_frame", "gpu_triangles_per_frame")
         counters = app.gpu_counters.METRICS
         coverage = app.gpu_counters.kgsl.READ_COVERAGE
         minimum = app.gpu_counters.kgsl.MIN_AXI_COVERAGE_PCT

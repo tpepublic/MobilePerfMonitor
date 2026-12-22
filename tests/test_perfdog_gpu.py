@@ -55,7 +55,7 @@ class PerfDogTests(unittest.TestCase):
                                           "--time-unit", "ns"]), 0)
         with raw.open(encoding="utf-8-sig", newline="") as file:
             rows = list(csv.DictReader(file))
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(len(rows), 2 * len(gpu.METRICS))
         self.assertEqual((rows[0]["time_raw"], rows[0]["sample_count"]), ("2500000000", "2"))
         replay = hub()
         replay.replay_meta, replay.replay_series = app.load_session(target)
@@ -150,6 +150,15 @@ class PerfDogTests(unittest.TestCase):
         batch.dynamicData = [entry, Message(type=1)]
         callback(event)
         self.assertEqual(rows, [reader.Sample(123, 7, "GPU General", "TexL1 Cache Miss", "%", 1.5)])
+
+    def test_qcom_preclipped_callback_and_explicit_units(self):
+        rows = []
+        basic = Message(time=123, preClippedPolygonsPerSecond=Message(value=42000))
+        reader.ServiceReader(rows.append)(Message(androidPerfData=Message(qcomGpuCounterBasic=basic)))
+        self.assertEqual(reader.replay(rows, "ms")["series"], {app.POLYGON_RATE: [[0, 42000]]})
+        for bad in ("vertices/s", "triangles/frame", "instructions/s"):
+            with self.assertRaises(ValueError):
+                reader.replay([rows[0]._replace(unit=bad)], "ms")
 
     def test_sdk_cache_has_different_wrapper_and_keeps_zero(self):
         rows = []
@@ -279,7 +288,7 @@ class PerfDogTests(unittest.TestCase):
             ui.hub, ui.chart_tags, ui.interval_marks = h, [], []
             meta, series = ui._session_payload()
             self.assertEqual(meta["gpu_counter_source"], "local_feed")
-            self.assertEqual(len(path.read_text(encoding="utf8").splitlines()), 7)
+            self.assertEqual(len(path.read_text(encoding="utf8").splitlines()), len(gpu.METRICS))
             target = self.root / "session.json"
             app.save_session(target, meta, series)
             replay = hub()

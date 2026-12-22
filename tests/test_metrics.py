@@ -72,12 +72,14 @@ class PerfettoTests(unittest.TestCase):
         names = {12: b"Clocks / Second", 234: b"Fragments Shaded / Second",
                  6: b"Vertex Instructions / Second", 174: b"Fragment Instructions / Second",
                  85: b"Read Total (Bytes/sec)", 33: b"Texture Memory Read BW (Bytes/Second)",
-                 70: b"% Texture L1 Miss", 11: b"Vertices Shaded / Second", 32: b"GPU Frequency"}
+                 70: b"% Texture L1 Miss", 11: b"Vertices Shaded / Second", 32: b"GPU Frequency",
+                 678: b"Pre-clipped Polygons / Second"}
         query = source(b"android.gpu.memory", {}) + source(b"gpu.counters", names)
         name, mapping = gpu.discover(query)
         self.assertEqual(name, "gpu.counters")
         self.assertEqual({v[0] for v in mapping.values()}, set(gpu.METRICS))
         self.assertEqual(mapping[234][0], "gpu_fragments_shaded_per_s")
+        self.assertEqual(mapping[678][0], app.POLYGON_RATE)
         self.assertEqual(mapping[33][0], "gpu_texture_read_bytes_per_s")
         self.assertNotIn(11, mapping)
         self.assertNotIn(32, mapping)
@@ -324,7 +326,7 @@ class GpuRecoveryTests(unittest.TestCase):
     def test_ui_last_counter_and_group_controls_only_change_counters(self):
         ui = app.NativeFPSApp.__new__(app.NativeFPSApp)
         ui.hub = hub()
-        ui.chart_order = ["fps", "gpu_usage"] + list(gpu.METRICS)
+        ui.chart_order = ["fps", "gpu_usage"] + list(gpu.METRICS) + [app.TRIANGLES_PER_FRAME]
         ui.chart_visible = dict.fromkeys(ui.chart_order, True)
         ui._apply_chart_layout = ui._refresh_chart_manager = ui._save_cfg = Mock()
         ui._chart_manager_list = Mock()
@@ -407,7 +409,7 @@ class GpuRecoveryTests(unittest.TestCase):
         ui.gpu_notice.pack.assert_called_once()
         ui.gpu_notice_text.configure.assert_called_once_with(text=gpu.KGSL_DENIED)
         titles = ui.gpu_notice_metrics.configure.call_args[1]["text"]
-        self.assertTrue(titles.startswith("6 项"))
+        self.assertTrue(titles.startswith("7 项"))
         self.assertNotIn("TexL1", titles)
         self.assertLess(titles.index("PS"), titles.index("VS"))
         for chart in ui.gpu_counter_charts.values():
@@ -439,11 +441,60 @@ class GpuRecoveryTests(unittest.TestCase):
 
 
 class PerFrameTests(unittest.TestCase):
-    def test_demo_has_all_three_charts(self):
+    def test_polygon_window_counts_presentations_not_neighbouring_seconds(self):
+        # The GPU window is 450 ms off the second. Edges are [start, end).
+        clock = {"origin_ms": 1000}
+        data = {"t": [1200, 1450, 1600, 1800, 1840, 1950, 2250, 2450, 2500, 2610],
+                "fps_t": [1000, 2000], "fps": [6, 4],
+                app.POLYGON_RATE: [[1450, 9], [1950, 800], [2450, 1200], [2950, 2]],
+                app.POLYGON_WINDOW: [[1450, 500], [1950, 500], [2450, 500], [2950, 500]]}
+        def read(gaps=()):
+            return app.per_frame_series(data, "latency", 1, clock, gaps)[app.TRIANGLES_PER_FRAME]
+        self.assertEqual(read(), [[1950, 100], [2450, 300]])
+        self.assertEqual(read([1800]), [[2450, 300]])
+        data[app.POLYGON_WINDOW][2][1] = 1000
+        self.assertEqual(read(), [[1950, 100], [2450, 200]])
+        data["t"] = [1200, 2500, 2610]
+        self.assertEqual(read(), [])
+
+    def test_triangles_raw_units_export_stats_and_ui_scale(self):
+        h = hub()
+        h.fps_points.extend([(1000, 30), (2000, 0), (3000, 60)])
+        h.gpu_points[app.POLYGON_RATE].extend([(1400, 15e6), (2400, 1), (3400, 0)])
+        snap = h.snapshot(all_data=True)
+        s = snap["series"]
+        self.assertEqual(s[app.TRIANGLES_PER_FRAME], [[1400, 500000], [3400, 0]])
+        self.assertEqual(app.summarize_interval_series(s, 1000, 3000)[app.TRIANGLES_PER_FRAME],
+                         (500000, 500000, 500000, 1))
+        rows = {float(r["t_ms"]): r for r in csv.DictReader(io.StringIO(app.export_csv(h)))}
+        self.assertEqual(float(rows[1400][app.POLYGON_RATE]), 15e6)
+        self.assertEqual(float(rows[1400][app.TRIANGLES_PER_FRAME]), 500000)
+        self.assertEqual(rows[2400][app.TRIANGLES_PER_FRAME], "")
+        ui = app.NativeFPSApp.__new__(app.NativeFPSApp)
+        ui.hub = h
+        ui.frame_charts = {app.TRIANGLES_PER_FRAME: Mock()}
+        ui.aux_vars = {app.TRIANGLES_PER_FRAME: Mock()}
+        ui._refresh_frame_metrics(snap, "android", 16, lambda _, fn: fn())
+        ui.frame_charts[app.TRIANGLES_PER_FRAME].set_data.assert_called_once_with(
+            [1400, 3400], [50, 0], 16)
+        h.replay_meta = {"source": "latency"}
+        h.replay_series = {app.POLYGON_RATE: [[1000, 15e6]]}
+        self.assertEqual(h.snapshot(True)["series"][app.TRIANGLES_PER_FRAME], [])
+
+    def test_polygon_rate_with_aggregate_fps_and_native_clock_fallback(self):
+        data = {"fps_t": [1000, 2000], "fps": [50, 25],
+                app.POLYGON_RATE: [[1350, 500], [2450, 1000], [3600, 2000]]}
+        self.assertEqual(app.per_frame_series(data, "timestats", 1)[app.TRIANGLES_PER_FRAME],
+                         [[1350, 20]])
+        out = app.per_frame_series(data, "latency", 1, {"origin_ms": 0})
+        self.assertEqual(out[app.TRIANGLES_PER_FRAME], [[2450, 20]])
+
+    def test_legacy_demo_has_three_charts_without_inventing_geometry(self):
         h = hub()
         h.replay_meta, h.replay_series = app.load_session(ROOT / "examples/sample_session.json")
         series = h.snapshot(all_data=True)["series"]
-        for key in app.FRAME_METRICS:
+        self.assertEqual(series[app.TRIANGLES_PER_FRAME], [])
+        for key in ("gpu_busy_ms_per_frame", "app_cpu_ms_per_frame", "energy_mj_per_frame"):
             self.assertGreater(len(series[key]), 1)
 
     def test_live_values_export_and_selection(self):

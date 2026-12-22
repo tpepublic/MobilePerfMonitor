@@ -121,7 +121,8 @@ def run(app, args):
                 started_at=started, preset=args.preset, capture_warnings=warnings)
     for k in ("frame_column", "chip", "gpu_available", "gpu_freq_available", "gpu_usage_available",
               "app_process_available", "app_memory_available", "network_available", "power_note",
-              "gpu_counter_names", "gpu_counter_note", "gpu_counter_source", "gpu_breaks", "sample_breaks"):
+              "gpu_counter_names", "gpu_counter_note", "gpu_counter_source", "kgsl_startup",
+              "gpu_breaks", "sample_breaks"):
         if snap.get(k) is not None:
             meta[k] = snap[k]
     names = {"t": "t_ms", "ft": "frame_ms", "fps_t": "fps_ts_ms"}

@@ -1,5 +1,7 @@
 # 小米 12 Pro 的 GPU 计数器试读
 
+新增的[小米 12 Pro 图元实测](XIAOMI12PRO_GEOMETRY.md)覆盖第八项 GPU 计数器和每帧三角面数估算。下文较早的七项测试保留原测量范围。
+
 红米 K30 Pro 上独立 KGSL 服务的七项实测及带宽复测方法见[Adreno 650 采集说明](ADRENO650.md)。小米 12 Pro 的测试覆盖同一台手机的两个系统版本，以及同型号另一台手机。
 
 ## 两台小米 12 Pro 的对照
@@ -171,7 +173,7 @@ MobilePerfMonitor 通过 ADB 在手机上临时运行[启动器](../tools/gpu_co
 | 手机端 KGSL 句柄 | 14:25:27 至 14:27:26 的 119 次观察中，主进程持有 KGSL 句柄，扩展进程未见句柄。14:27:27 起未再看到主进程持有该句柄，核对至 14:27:59 |
 | 系统跟踪 | 上述观察点均显示 0 个 Perfetto 会话，未见已注册的 `gpu.counters`。普通 shell 仍读不到开关值 |
 | 常规采集 | 14:28:00 对 Wi-Fi 缓存及事务日志的副本进行只读检查，SQLite 完整性检查通过。`PerfData` 有 102 行，跨度 101.003 秒，101 行 FPS 非零、12 行 GPU 使用率非零。`frameTimeData` 有 2,468 行 |
-| GPU 硬件计数器 | 缓存列出 11 个分组、59 个指标定义，包含下表全部七项。`DynamicData` 为 0 行，未发现可回放的动态样本。所有目标的独立 `unit` 字段为空 |
+| GPU 硬件计数器 | 缓存列出 11 个分组、59 个指标定义，包含当时核对的七项。`DynamicData` 为 0 行，未发现可回放的动态样本。所有目标的独立 `unit` 字段为空 |
 
 本次验证了设备与电脑的常规数据传输，以及七项的分组和名称。指标定义存在不能证明各组都已启用。打开 KGSL 设备也不能证明读取成功。在可见的 PerfDog 进程日志中未匹配到对应的错误码。`EACCES`（13）和 `EPERM`（1）来自[自有服务实测](ADRENO730.md#加入开关初始化后的两轮真机验证)，尚无法确认 PerfDog 是否遇到同一错误。本机汇总保存在 `build/zeus-gpu-observe-04-end.json`。
 
@@ -181,7 +183,7 @@ MobilePerfMonitor 通过 ADB 在手机上临时运行[启动器](../tools/gpu_co
 
 检查本机时，Windows 没有运行独立的 PerfDogService，默认端口 23456 没有监听。桌面包内有服务相关代码，桌面界面使用的通道在 Java 进程内部。没有启动或登录 Service，也没有收到设备验证失败的响应。安装包内含相关类不代表本机已有外部可订阅的服务。腾讯的[服务说明](https://www.wetest.net/blog/common-questions-about-perfdogservice-968.html)和[授权说明](https://www.wetest.net/blog/how-to-apply-token-for-perfdogservice-966.html)适用于独立的 SDK 环境。
 
-下表的分组和名称已用这次小米 Wi-Fi 缓存中的定义核对。其他版本仍以各自的 `category`、`key`、`unit` 和实际数值为准。固定字段来自腾讯[公开的消息定义](https://github.com/perfdog/perfdog-service-demo-v2/blob/master/perfdog_pb2.py)。
+下表汇总小米 Wi-Fi 缓存中的计数器定义，图元项另经同机同步录制验证。其他版本仍以各自的 `category`、`key`、`unit` 和实际数值为准。固定字段来自腾讯[公开的消息定义](https://github.com/perfdog/perfdog-service-demo-v2/blob/master/perfdog_pb2.py)。
 
 | 目标 | PerfDog 分组 | 指标名称 | 已核对的 PerfDog 字段与限制 |
 | --- | --- | --- | --- |
@@ -192,6 +194,7 @@ MobilePerfMonitor 通过 ADB 在手机上临时运行[启动器](../tools/gpu_co
 | GPU 读取带宽 | GPU Memory Stats | `Read Total (Bytes/sec)` | 固定字段 `qcomGpuCounterMemory.readTotal` 没有声明单位，先保留原值。动态字段明确单位后可回放 |
 | 贴图读取带宽 | GPU Memory Stats | `Texture Memory Read BW (Bytes/Second)` | 需要独立的动态计数器 |
 | 纹理 L1 未命中率 | GPU Stalls | `% Texture L1 Miss` | 需要动态计数器。固定字段 `textureL2Miss` 属于 L2 |
+| 裁剪前图元速率 | GPU Primitive Processing | `Pre-clipped Polygons/Second` | 支持动态曲线和 Service 回调字段 `qcomGpuCounterBasic.preClippedPolygonsPerSecond`。有同期 FPS 才能折算每帧值 |
 
 ### 读取已有记录
 
@@ -234,7 +237,7 @@ with live_reader(device, r"D:\Captures\gpu-new.jsonl") as receive:
 
 ### 复用独立采集器
 
-其他采集器可直接调用 [Writer](../src/gpu_feed.py)，无需安装腾讯 SDK。构造时传入新文件路径和手机实际序列号。每次调用 `writer.write(values)` 只传入本次有读数的指标，字段名见[七项图表对应表](USAGE.md#gpu-硬件计数器)。次数用每秒的原始计数，带宽用字节每秒，百分比为 0 到 100。不要先除以一百万。
+其他采集器可直接调用 [Writer](../src/gpu_feed.py)，无需安装腾讯 SDK。构造时传入新文件路径和手机实际序列号。每次调用 `writer.write(values)` 只传入本次有读数的指标，字段名见[GPU 硬件计数器对应表](USAGE.md#gpu-硬件计数器)。次数用每秒的原始计数，带宽用字节每秒，百分比为 0 到 100。不要先除以一百万。
 
 ```python
 from src.gpu_feed import Writer

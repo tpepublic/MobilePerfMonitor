@@ -307,7 +307,11 @@ int main(int argc, char **argv) {
     vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+#ifdef MPM_GRID
+    vkCmdDraw(cmd, 6 * MPM_GRID * MPM_GRID, layers, 0, 0);
+#else
     vkCmdDraw(cmd, 3, layers, 0, 0);
+#endif
     vkCmdEndRenderPass(cmd);
     if (stats) vkCmdEndQuery(cmd, queries, 0);
     CHECK(vkEndCommandBuffer(cmd));

@@ -161,7 +161,8 @@ class SkillTests(unittest.TestCase):
         path = self.session(gpu_read_coverage_pct=[[500, 89], [1500, 100]], **counters)
         report = self.cmd("summary", path, "--focus", "gpu")
         self.assertEqual(report["frames"], {})
-        self.assertEqual(report["gpu_counters_available"], 7)
+        self.assertEqual(report["gpu_counters_available"], 8)
+        self.assertEqual(report["metrics"]["gpu_preclipped_polygons_million_per_s"]["mean"], 2)
         self.assertEqual(report["metrics"]["gpu_read_MBps"]["mean"], 4)
         self.assertEqual(report["metrics"]["gpu_texture_read_MBps"]["mean"], 2)
         self.assertEqual(report["metrics"]["gpu_tex_l1_miss_pct"]["mean"], 10)
@@ -252,7 +253,7 @@ class SkillTests(unittest.TestCase):
                 patch.object(app, "fetch_latency", return_value=(1000, [(0, 10, 10), (0, 20, 20)])):
             with self.assertRaises(ValueError):
                 self.cmd(*args, "--device-id", "expected")
-            for preset, size in (("common", 0), ("power", 0), ("gpu", 7), ("detail", 0)):
+            for preset, size in (("common", 0), ("power", 0), ("gpu", 8), ("detail", 0)):
                 opts = mpm.parser().parse_args([str(a) for a in (*args, "--preset", preset)])
                 hub = mpm_capture.make_hub(app, opts)
                 self.assertEqual(len(hub.gpu_selection), size)

@@ -29,7 +29,7 @@ Android 优先读取 SurfaceFlinger 逐帧时间戳，必要时使用聚合统�
 - **Android**　在手机上开启 USB 调试并授权电脑。选择设备和应用后点击“开始”。要改用 Wi-Fi，先点击“无线连接”，确认设备栏显示无线地址后拔线。程序优先使用随包的 ADB，也可以用 `--adb` 指定其他路径。
 - **iOS**　在 Windows 上安装 Apple Mobile Device 驱动，解锁手机并信任电脑。首次无线配对需要 USB 连接。
 
-左侧可查看 GPU 每帧忙碌时间、应用 CPU 每帧消耗和整机每帧能耗。三项指标按同一时间段内的 FPS 折算。查看能耗时请使用无线连接并拔掉电源。详见[每帧指标](docs/USAGE.md#每帧指标)。
+左侧可查看 GPU 每帧忙碌时间、应用 CPU 每帧消耗和整机每帧能耗。Android 还可显示裁剪前图元速率（Pre-clipped Polygons/Second）和每帧三角面数估算。只勾选「每帧三角面数（估算）」也会自动采集图元和 FPS。查看能耗时请使用无线连接并拔掉电源。详见[每帧指标](docs/USAGE.md#每帧指标)和[小米 12 Pro 与 PerfDog 图元同步实测](docs/XIAOMI12PRO_GEOMETRY.md)。
 
 Android 实时录制按「图表管理」的勾选项[按需采集](docs/USAGE.md#android-按需采集)。测游戏耗电选「功耗测试」，观察 CPU、GPU、温度和内存选「常规性能」，定位渲染问题可单独加开 [GPU 硬件计数器](docs/USAGE.md#gpu-硬件计数器)。暂停或全部隐藏会停止手机端采集。[小米 12 Pro 的 WiFi 对照](docs/XIAOMI12PRO_WIFI_PHASE2.md)记录了各档位的功耗和帧时间。
 

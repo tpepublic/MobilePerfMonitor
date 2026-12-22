@@ -15,7 +15,7 @@ import sys
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from perfdog_gpu import (FRAGMENTS, GPU_COUNTER, METRICS, Sample, _TIME_TO_MS, _metric,
+from perfdog_gpu import (FRAGMENTS, POLYGONS, GPU_COUNTER, METRICS, Sample, _TIME_TO_MS, _metric,
                          _number, recording_rows, replay)
 from gpu_feed import Writer
 
@@ -88,6 +88,11 @@ class ServiceReader:
             self._android(cache_data.AndroidPerfData)
 
     def _android(self, android):
+        if android.HasField("qcomGpuCounterBasic"):
+            basic = android.qcomGpuCounterBasic
+            if basic.HasField("preClippedPolygonsPerSecond"):
+                self.emit(Sample(basic.time, -1, "QComGpuCounterBasic", POLYGONS,
+                                 "polygons/s", basic.preClippedPolygonsPerSecond.value))
         if android.HasField("qcomGpuCounterShader"):
             shader = android.qcomGpuCounterShader
             if shader.HasField("fragmentsShadedPerSecond"):

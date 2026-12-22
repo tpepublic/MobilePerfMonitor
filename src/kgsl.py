@@ -10,6 +10,7 @@ HEADERS = {b"A650v1": SOURCE, b"A730v1": SOURCE_730}
 ALWAYSON_HZ = 19_200_000
 BYTES_PER_BEAT = 32
 READ_RATE = "gpu_read_bytes_per_s"
+POLYGON_RATE = "gpu_preclipped_polygons_per_s"
 READ_COVERAGE = "gpu_read_coverage_pct"
 MIN_AXI_COVERAGE_PCT = 90
 EVENTS = {
@@ -21,6 +22,7 @@ EVENTS = {
     "gpu_texture_read_bytes_per_s": ("纹理通路 · TP + UCHE 解压读（含共享访问）",
                                      ("tp", "cmp0", "cmp1")),
     "gpu_tex_l1_miss_pct": ("TP · L1 未命中 / 请求", ("misses", "requests")),
+    POLYGON_RATE: ("TSE · 裁剪前输入图元", ("input_prims",)),
 }
 EVENTS_730 = {
     "gpu_cycles_per_s": EVENTS["gpu_cycles_per_s"],
@@ -33,6 +35,7 @@ EVENTS_730 = {
     "gpu_texture_read_bytes_per_s": ("纹理通路 · 32 字节 × (UCHE 4 + CMP 7)（含共享访问）", ("tp", "cmp")),
     "gpu_tex_l1_miss_pct": ("TP + BV_TP · L1 未命中 / 请求",
                             ("misses", "requests", "bv_misses", "bv_requests")),
+    POLYGON_RATE: EVENTS[POLYGON_RATE],
 }
 PROFILES = {SOURCE: EVENTS, SOURCE_730: EVENTS_730}
 RAW_730 = {"always"} | {event for _, events in EVENTS_730.values() for event in events}
@@ -352,6 +355,10 @@ def windows(samples, interval, timing=None):
                 seconds = elapsed
                 if source == SOURCE_730:
                     seconds = _a730_seconds(delta, elapsed, "always" in raw, timing)
+                if timing is not None and "input_prims" in delta:
+                    # The FPS timeline uses device BOOTTIME, even if the GPU
+                    # rate is normalized by ALWAYSON.
+                    timing["polygon_window_ms"] = (timestamp - start) / 1e6
                 read_seconds = axi.finish(delta, timestamp - start, seconds, timing) if paired else None
                 yield timestamp / 1e6, rates(delta, seconds, source, read_seconds)
                 start = timestamp

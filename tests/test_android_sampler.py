@@ -24,13 +24,13 @@ def hub(keys, source="latency", running=True):
 
 class DemandTests(unittest.TestCase):
     def test_all_charts_and_derived_sources(self):
-        self.assertEqual(31, len(sampler.BASE) + len(app.FRAME_METRICS) + len(app.gpu_counters.METRICS))
+        self.assertEqual(33, len(sampler.BASE) + len(app.FRAME_METRICS) + len(app.gpu_counters.METRICS))
         for key in sampler.BASE:
             self.assertEqual({key}, hub([key]).required)
         for key, spec in app.FRAME_METRICS.items():
             h = hub([key])
             self.assertEqual(h.required, {"fps", spec[3]})
-            self.assertFalse(h.gpu_selection)
+            self.assertEqual(h.gpu_selection, {spec[3]} & app.gpu_counters.METRICS.keys())
             self.assertFalse(h._jobs["network"] or h._jobs["detail"])
         h = hub(sampler.POWER_PRESET)
         self.assertFalse(sampler.fields(h.required))
@@ -40,6 +40,18 @@ class DemandTests(unittest.TestCase):
         h = hub(app.gpu_counters.METRICS, running=False)
         self.assertFalse(h.required)
         self.assertEqual(set(app.gpu_counters.METRICS), h.gpu_selection)
+
+    def test_triangles_keeps_only_fps_and_input_primitives_active(self):
+        h = hub([app.TRIANGLES_PER_FRAME])
+        self.assertEqual(h.gpu_selection, {app.POLYGON_RATE})
+        self.assertEqual(h._jobs["frames"], {"fps"})
+        self.assertFalse(h._jobs["device"])
+        h.running = False
+        h.set_charts([app.POLYGON_RATE])
+        self.assertFalse(h.required)
+        self.assertEqual(h.gpu_selection, {app.POLYGON_RATE})
+        h.set_charts([])
+        self.assertFalse(h.gpu_selection)
 
     def test_all_workers_park_even_in_auto_or_timestats(self):
         for source in ("latency", "auto", "timestats"):

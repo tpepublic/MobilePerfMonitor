@@ -1080,6 +1080,10 @@ def parse_power_output(text):
     return None
 
 
+POLYGON_RATE = gpu_counters.kgsl.POLYGON_RATE
+POLYGON_WINDOW = "gpu_polygon_window_ms"
+TRIANGLES_PER_FRAME = "gpu_triangles_per_frame"
+
 # Title, display unit, colour, input series and scope of the estimate.
 FRAME_METRICS = {
     "gpu_busy_ms_per_frame": ("GPU 每帧忙碌时间", "ms/帧", "#25c9cb", "gpu_usage",
@@ -1088,9 +1092,11 @@ FRAME_METRICS = {
                              "应用多线程累计 · 单核 100%"),
     "energy_mj_per_frame": ("整机每帧能耗", "mJ/帧", "#ffb347", "power",
                             "整机放电功率折算 · 估算值"),
+    TRIANGLES_PER_FRAME: ("每帧三角面数（估算）", "万面/帧", "#70e1bd", POLYGON_RATE,
+                          "整机裁剪前图元 ÷ 应用帧数 · 按三角形估算"),
 }
 EXTRA_METRICS = (tuple(FRAME_METRICS) + tuple(gpu_counters.METRICS)
-                 + (gpu_counters.kgsl.READ_COVERAGE,))
+                 + (gpu_counters.kgsl.READ_COVERAGE, POLYGON_WINDOW))
 
 
 def gpu_read_coverage_label(pct):
@@ -1122,12 +1128,45 @@ def series_bounds_ms(series):
     return min(a for a, _ in bounds), max(b for _, b in bounds)
 
 
-def per_frame_series(series, source, interval, clock=None):
+def series_breaks(boundaries, key):
+    """Return numeric segment boundaries from live or recorded metadata."""
+    times = boundaries.get(key) if isinstance(boundaries, dict) else None
+    if not isinstance(times, (list, tuple)):
+        return []
+    return [t for t in times if type(t) in (int, float) and math.isfinite(t)]
+
+
+def per_frame_series(series, source, interval, clock=None, fps_breaks=()):
     """Match each reading to its completed FPS window, keeping the sensor timestamp."""
     stamps, rates = series.get("fps_t", []), series.get("fps", [])
     aggregate = source in ("timestats", "ios")
     durations = {s[0]: s[4] for s in series.get("timestats_samples", [])
                  if len(s) > 4 and s[4]}
+    polygon_windows = dict(series.get(POLYGON_WINDOW, []))
+    frames = series.get("t", [])
+
+    def polygon_fps(t):
+        # KGSL runs on its own cadence, often >250 ms off a whole second.
+        # Count presentations in this actual GPU window, including after an
+        # interval change. Wait for a complete segment on both edges.
+        if not aggregate and t in polygon_windows and clock and clock.get("origin_ms") is not None:
+            width = polygon_windows[t]
+            if not width or not math.isfinite(width) or width <= 0:
+                return None
+            start = t - width
+            if (not frames or frames[0] > start or frames[-1] < t or
+                    any(start < gap <= t for gap in fps_breaks)):
+                return None
+            return (bisect_left(frames, t) - bisect_left(frames, start)) * 1000 / width
+        # No native window boundaries (Perfetto, external feeds, older
+        # recordings). Match the centre of the rate interval to an FPS bin.
+        if not aggregate and clock and clock.get("origin_ms") is not None:
+            midpoint = t - interval * 500
+            i = bisect_right(stamps, midpoint) - 1
+            if 0 <= i < len(rates) and midpoint - stamps[i] < 1000:
+                return rates[i]
+            return None
+        return fps_at(t)
 
     def fps_at(t):
         if aggregate:
@@ -1163,11 +1202,12 @@ def per_frame_series(series, source, interval, clock=None):
                 continue
             if raw == "gpu_usage" and value > 100:
                 continue
-            fps = fps_at(row[0])
+            fps = polygon_fps(row[0]) if raw == POLYGON_RATE else fps_at(row[0])
             if fps is None or not math.isfinite(fps) or fps <= 0:
                 continue
             # 1% of one second = 10 ms. mW / (frames/s) = mJ/frame.
-            points.append([row[0], round(value * (1 if power else 10) / fps, 4)])
+            scale = 10 if raw in ("gpu_usage", "app_cpu") else 1
+            points.append([row[0], round(value * scale / fps, 4)])
     return result
 
 
@@ -2237,6 +2277,7 @@ class CollectorHub:
         self.power_note = None
         self.gpu_points = {key: deque() for key in gpu_counters.METRICS}
         self.gpu_read_coverage = deque()
+        self.polygon_windows = deque()
         self.gpu_selection = frozenset(gpu_counters.METRICS)
         self.gpu_breaks = {}
         self._gpu_recorded_names = {}
@@ -2374,6 +2415,10 @@ class CollectorHub:
                     self._gpu_received = True
                     if key in monitor.names:
                         self._gpu_recorded_names[key] = monitor.names[key]
+                    if key == POLYGON_RATE and getattr(monitor, "source", None) in gpu_counters.kgsl.SOURCES:
+                        width = monitor.kgsl_startup.get("timing", {}).get("polygon_window_ms")
+                        if width:
+                            self.polygon_windows.append((t, width))
                 if (gpu_counters.kgsl.READ_RATE in selected
                         and getattr(monitor, "source", None) == gpu_counters.kgsl.SOURCE_730):
                     timing = monitor.kgsl_startup.get("timing", {})
@@ -2435,6 +2480,7 @@ class CollectorHub:
             for points in self.gpu_points.values():
                 points.clear()
             self.gpu_read_coverage.clear()
+            self.polygon_windows.clear()
             self.gpu_breaks.clear()
             self.sample_breaks.clear()
             self._device_epochs = {}
@@ -2585,7 +2631,7 @@ class CollectorHub:
         with self.lock:
             self.required = needs
             self._update_jobs()
-        self.set_gpu_counters(selected.intersection(gpu_counters.METRICS))
+        self.set_gpu_counters((selected | needs).intersection(gpu_counters.METRICS))
 
     @property
     def paused(self):
@@ -3332,8 +3378,9 @@ class CollectorHub:
         if recorded is None or any(key not in recorded for key in FRAME_METRICS):
             source = snap["meta"].get("source", snap["source"])
             interval = snap["meta"].get("interval") or self.interval
+            breaks = series_breaks(snap.get("sample_breaks"), "fps")
             for key, rows in per_frame_series(snap["series"], source, interval,
-                                              snap["meta"].get("device_clock")).items():
+                                              snap["meta"].get("device_clock"), breaks).items():
                 if recorded is None or key not in recorded:
                     snap["series"][key] = rows
         if snap["meta"].get("platform") != "ios" and self.source != "ios":
@@ -3430,6 +3477,7 @@ class CollectorHub:
                     "gpu_usage": [list(x) for x in self._slice(self.gpu_usage_points, cutoff, all_data)],
                     **{key: [list(x) for x in self._slice(points, cutoff, all_data)]
                        for key, points in self.gpu_points.items()},
+                    POLYGON_WINDOW: [list(x) for x in self._slice(self.polygon_windows, cutoff, all_data)],
                     gpu_counters.kgsl.READ_COVERAGE: [
                         list(x) for x in self._slice(self.gpu_read_coverage, cutoff, all_data)],
                     "network": [list(x) for x in self._slice(self.network_points, cutoff, all_data)],
@@ -4566,6 +4614,8 @@ class NativeChart(object):
         if 0 < abs(value) < (1 if unit == "MB/s" else 0.1):
             return "%.3g%s" % (value, unit)
         digits = 0 if unit == "MHz" or self.title == "FPS" else 1
+        if unit in ("百万图元/s", "万面/帧"):
+            digits = 2
         return ("%%.%df%%s" % digits) % (float(value), unit)
 
     def _selection_lines(self):
@@ -4589,6 +4639,8 @@ class NativeChart(object):
             if samples:
                 digits = 0 if value_unit in ("MHz", "FPS", "mW", "mA", "mV", "Hz") else 1
                 pattern = "%%.%df" % digits
+                if value_unit in ("百万图元/s", "万面/帧"):
+                    pattern = "%.2f" if min(samples) >= .01 else "%.4g"
                 lines.append("%s  均%s  低%s  高%s%s" % (
                     name, pattern % (sum(samples) / len(samples)),
                     pattern % min(samples), pattern % max(samples), value_unit))
@@ -5602,6 +5654,8 @@ class NativeFPSApp(object):
         self.aux_labels = {}
         for i, (key, label) in enumerate((("cpu_total", "整机 CPU"),
                                            ("gpu_usage", "GPU 使用率"),
+                                           (POLYGON_RATE, "裁剪前图元/s"),
+                                           (TRIANGLES_PER_FRAME, "三角面/帧(估)"),
                                            ("gpu_busy_ms_per_frame", "GPU 忙碌/帧"),
                                            ("app_cpu_ms_per_frame", "CPU 消耗/帧"),
                                            ("energy_mj_per_frame", "整机能耗/帧"),
@@ -5798,6 +5852,13 @@ class NativeFPSApp(object):
         saved_visible = self.cfg.get("chart_visible")
         if isinstance(saved_visible, dict) and "thread_cpu" not in saved_visible:
             saved_visible["thread_cpu"] = saved_visible.get("ue_threads", True)
+        if isinstance(saved_visible, dict):
+            # Upgrading must not turn on KGSL in a power-only capture, or
+            # start FPS collection in a counter-only capture.
+            all_counters = all(saved_visible.get(k, True) for k in gpu_counters.METRICS if k != POLYGON_RATE)
+            saved_visible.setdefault(POLYGON_RATE, all_counters)
+            saved_visible.setdefault(TRIANGLES_PER_FRAME, saved_visible[POLYGON_RATE] and
+                                     saved_visible.get("fps", True))
         self.chart_visible = {key: saved_visible.get(key, True) is not False
                               if isinstance(saved_visible, dict) else True
                               for key in defaults}
@@ -6211,7 +6272,7 @@ class NativeFPSApp(object):
         gpu = self.ttk.Frame(frame)
         gpu.pack(fill="x", pady=(8, 4))
         self.ttk.Label(gpu, text="GPU 硬件计数器").pack(side="left")
-        for label, value in (("七项全关", False), ("七项全开", True)):
+        for label, value in (("全部关闭", False), ("全部开启", True)):
             self.ttk.Button(gpu, text=label, width=9,
                             command=lambda v=value: self._set_gpu_charts(v)).pack(
                                 side="right", padx=(6, 0))
@@ -6289,7 +6350,7 @@ class NativeFPSApp(object):
         self._save_cfg()
 
     def _set_gpu_charts(self, visible):
-        self._set_all_charts(visible, gpu_counters.METRICS)
+        self._set_all_charts(visible, (*gpu_counters.METRICS, TRIANGLES_PER_FRAME))
 
     def _set_all_charts(self, visible, keys=None):
         for key in (self.chart_order if keys is None else keys):
@@ -7466,12 +7527,22 @@ class NativeFPSApp(object):
             reason = None
             if raw == "power" and samples and external_power(samples[-1]):
                 reason = "外接电源 · 请在电池放电时查看每帧能耗"
+            elif raw == POLYGON_RATE and platform == "ios":
+                reason = "iOS 当前采集接口未提供裁剪前图元数"
+            elif raw == POLYGON_RATE and snap.get("running") and (
+                    snap.get("paused") or POLYGON_RATE not in self.hub.gpu_selection or
+                    "fps" not in self.hub.required):
+                reason = "裁剪前图元或 FPS 采集已暂停或关闭"
+            elif (raw == POLYGON_RATE and snap.get("running")
+                  and self.gpu_counter_charts[POLYGON_RATE].suppress_current):
+                reason = snap.get("gpu_counter_note") or "本窗口暂无有效的裁剪前图元读数"
             elif series.get("fps") and not series["fps"][-1]:
                 reason = "当前 FPS 为 0，无法折算"
             elif not rows or now - rows[-1][0] > max_age:
                 reason = {"gpu_usage": "需要整机 GPU 使用率和有效 FPS",
                           "app_cpu": "需要应用 CPU 使用率和有效 FPS",
-                          "power": "需要整机放电功率和有效 FPS"}[raw]
+                          "power": "需要整机放电功率和有效 FPS",
+                          POLYGON_RATE: "需要裁剪前图元和同一窗口的有效帧数据"}[raw]
             if platform == "ios":
                 if raw == "app_cpu":
                     hint = "应用 CPU 归一化值折算"
@@ -7479,9 +7550,17 @@ class NativeFPSApp(object):
             chart.empty_text = reason
             chart.hint = (reason or hint) if rows else None
             chart.suppress_current = bool(reason)
-            self.aux_vars[key].set("--" if reason else "%.1f %s" % (rows[-1][1], unit.split("/")[0]))
+            scale = 1e4 if raw == POLYGON_RATE else 1
+            current = "--"
+            if not reason:
+                value = rows[-1][1]
+                if raw == POLYGON_RATE:
+                    current = "%.0f 面" % value if value < scale else "%.2f 万面" % (value / scale)
+                else:
+                    current = "%.1f %s" % (value, unit.split("/")[0])
+            self.aux_vars[key].set(current)
             safe_set(chart.title, lambda: chart.set_data(
-                [r[0] for r in rows], [r[1] for r in rows], refresh))
+                [r[0] for r in rows], [r[1] / scale for r in rows], refresh))
 
     def _refresh_gpu_counters(self, snap, platform, refresh, safe_set):
         names = snap.get("gpu_counter_names") or {}
@@ -7502,10 +7581,7 @@ class NativeFPSApp(object):
             rows = snap["series"].get(key) or []
             chart.suppress_current = False
             chart.sample_coverage = {}
-            breaks = snap.get("gpu_breaks")
-            times = breaks.get(key) if isinstance(breaks, dict) else None
-            chart.sample_breaks = ([t for t in times if type(t) in (int, float)]
-                                   if isinstance(times, list) else ())
+            chart.sample_breaks = series_breaks(snap.get("gpu_breaks"), key)
             if native and key == gpu_counters.kgsl.READ_RATE:
                 coverage = snap["series"].get(gpu_counters.kgsl.READ_COVERAGE) or []
                 chart.sample_coverage = {t: pct for t, pct in coverage if pct < 100}
@@ -7584,8 +7660,7 @@ class NativeFPSApp(object):
             self.gpu_source_button.configure(state="disabled" if locked else "normal")
             if replaying:
                 self.gpu_source_var.set("GPU 来源 · 历史记录")
-            elif platform == "android" and not any(
-                    self.chart_visible[k] for k in gpu_counters.METRICS):
+            elif platform == "android" and not self.hub.gpu_selection:
                 self.gpu_source_var.set("GPU 计数器 · 正在停止" if snap.get("gpu_collecting")
                                         else "GPU 计数器 · 已关闭")
             elif self._gpu_feed_path:
@@ -7639,9 +7714,10 @@ class NativeFPSApp(object):
                 if key in gpu_counters.METRICS:
                     continue
                 sources = (("fps", FRAME_METRICS[key][3]) if key in FRAME_METRICS else (key,))
-                chart.sample_breaks = sorted(
-                    t for k in sources for t in (boundaries.get(k) or [])
-                    if isinstance(t, (int, float))) if isinstance(boundaries, dict) else []
+                gaps = [t for k in sources for t in series_breaks(boundaries, k)]
+                if key == TRIANGLES_PER_FRAME:
+                    gaps.extend(series_breaks(snap.get("gpu_breaks"), POLYGON_RATE))
+                chart.sample_breaks = sorted(gaps)
             if snap.get("frame_column") == 2:
                 self.fps_chart.hint = "设备未提供上屏时间，使用帧就绪时间"
             _safe_set("FPS", lambda: self.fps_chart.set_data(s.get("fps_t"), s.get("fps"), refresh))
@@ -7785,8 +7861,17 @@ class NativeFPSApp(object):
                 [r[0] for r in gf], [r[1] for r in gf], refresh))
             _safe_set("GPU使用率", lambda: self.gpu_usage_chart.set_data(
                 [r[0] for r in gu], [r[1] for r in gu], refresh))
-            self._refresh_frame_metrics(snap, platform, refresh, _safe_set)
             self._refresh_gpu_counters(snap, platform, refresh, _safe_set)
+            self._refresh_frame_metrics(snap, platform, refresh, _safe_set)
+            polygons = s.get(POLYGON_RATE) or []
+            show_rate = (polygons and not self.gpu_counter_charts[POLYGON_RATE].suppress_current
+                         and (not snap.get("running") or
+                              (not snap.get("paused") and POLYGON_RATE in self.hub.gpu_selection)))
+            rate_label = "--"
+            if show_rate:
+                rate = polygons[-1][1]
+                rate_label = "%.0f" % rate if rate < 1e4 else "%.2f M" % (rate / 1e6)
+            self.aux_vars[POLYGON_RATE].set(rate_label)
             _safe_set("Network", lambda: self.network_chart.set_multi_data(
                 [r[0] for r in network],
                 [[r[i] if len(r) > i else None for r in network] for i in (1, 2)], refresh))

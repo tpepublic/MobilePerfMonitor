@@ -29,6 +29,7 @@ METRICS = {
     "gpu_read_bytes_per_s": ("GPU 读取带宽", "MB/s", 1e6, "#4dd0e1"),
     "gpu_texture_read_bytes_per_s": ("贴图读取带宽", "MB/s", 1e6, "#a4d957"),
     "gpu_tex_l1_miss_pct": ("TexL1 Cache Miss", "%", 1, "#ff7373"),
+    kgsl.POLYGON_RATE: ("裁剪前图元 · Pre-clipped Polygons/Second", "百万图元/s", 1e6, "#40dca4"),
 }
 NAMES = {
     "gpu_cycles_per_s": ("Clocks / Second", "GPU Cycles / Second", "GPU Clocks / Second"),
@@ -40,6 +41,7 @@ NAMES = {
                                      "Texture Read Bandwidth (Bytes/sec)"),
     "gpu_tex_l1_miss_pct": ("% Texture L1 Miss", "Texture L1 Cache Miss (%)",
                            "TexL1 Cache Miss (%)"),
+    kgsl.POLYGON_RATE: ("Pre-clipped Polygons/Second", "Preclipped Polygons/Second"),
 }
 KGSL_DENIED = "高通驱动拒绝读取 GPU 硬件计数器（KGSL EPERM）"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)

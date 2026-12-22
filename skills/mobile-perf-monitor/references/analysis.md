@@ -17,4 +17,4 @@ python -B $m summary '路径\对局.json' --range 30 45 --focus gpu --top 0
 - 逐帧 Jank 统计帧间隔严格大于两倍录制刷新周期的次数，BigJank 为帧间隔超过 125 ms，慢帧为至少 50 ms。TimeStats 直方图给出近似值，iOS 为屏幕 FPS。新版 Android CSV 用 `refresh_ms` 保存刷新周期，用 `frame_column` 保留原会话的逐帧统计方式。不要用 `refresh_hz` 的动态采样值反推 Jank 阈值。
 - 概览分别报告进程 VmRSS（`app_rss_MiB`）和 meminfo TOTAL RSS（`meminfo_rss_MiB`）。桌面卡片优先显示后者，不能合并求平均。用 `--focus memory` 检查各自的采样区间。旧 CSV 可能缺少刷新周期或混用两种 RSS。优先读取原 JSON，需要 CSV 时在工程根目录运行 `.\MobilePerfMonitor.exe --load '对局.json' --out '对局-新版.csv'`，输出文件须为新文件。若只有旧 CSV，报告默认阈值和 RSS 拆分的局限。
 - Android 应用 CPU 以一个核心为 100%，可超过 100%。热点线程基于被采样的线程，结合样本数解释。GPU 利用率、硬件计数器、放电功耗均为整机口径。只有应用 CPU、GPU 利用率和帧时间同时出现也无法单独证明瓶颈归因。
-- GPU 带宽用十进制 MB/s，VS、PS、着色片元和时钟分别以百万为单位。结合 AXI 覆盖、采样数和最大空档判断可信度。功耗是有效放电点的算术平均，忽略明确插电点，关注来源和外接电源。每帧能耗评估沿用工具的时间匹配。内存区分 Android PSS、RSS、内核可用、Android 可用及 iOS physFootprint。短时上涨不足以证明泄漏。
+- GPU 带宽用十进制 MB/s，VS、PS、着色片元、裁剪前图元和时钟分别以百万为单位。`gpu_triangles_per_frame` 以面/帧为单位，按整机裁剪前图元速率与同一时间段的应用 FPS 估算，无法推断可见面数或应用独占面数。结合 AXI 覆盖、采样数和最大空档判断可信度。功耗是有效放电点的算术平均，忽略明确插电点，关注来源和外接电源。每帧能耗评估沿用工具的时间匹配。内存区分 Android PSS、RSS、内核可用、Android 可用及 iOS physFootprint。短时上涨不足以证明泄漏。

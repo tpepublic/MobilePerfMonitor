@@ -24,6 +24,7 @@ class Sample(NamedTuple):
 
 GPU_COUNTER = 0  # DynamicPerfDataType in PerfDogService v2
 FRAGMENTS = "Fragments Shaded / Second"
+POLYGONS = "Pre-clipped Polygons/Second"
 MAX_FRAME_SIZE = 256 * 1024 * 1024
 
 
@@ -111,6 +112,8 @@ def _metric(row):
         units = {"cycles/s": 1, "clocks/s": 1, "周期/s": 1, "百万周期/s": 1e6}
     elif key == "gpu_fragments_shaded_per_s":
         units = {"fragments/s": 1, "片元/s": 1, "百万片元/s": 1e6}
+    elif key == "gpu_preclipped_polygons_per_s":
+        units = {"polygons/s": 1, "primitives/s": 1, "图元/s": 1, "百万图元/s": 1e6}
     else:
         units = {"instructions/s": 1, "条/s": 1, "百万条/s": 1e6}
     if name in _ALIASES:  # These names already spell out the unit.

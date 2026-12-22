@@ -20,6 +20,7 @@ static const struct event a650[] = {
     {"requests", 9, 6}, {"misses", 9, 7},
     {"axi0", 13, 34}, {"axi1", 13, 35}, {"tp", 8, 4},
     {"cmp0", 26, 30}, {"cmp1", 26, 31},
+    {"input_prims", 6, 6},  // TSE_INPUT_PRIM, before hardware clipping.
 #ifdef MPM_CALIBRATE
     {"ccu", 26, 3}, {"cmp", 26, 7},
 #endif
@@ -33,6 +34,7 @@ static const struct event a730[] = {
     {"requests", 9, 6}, {"misses", 9, 7},
     {"bv_requests", 48, 6}, {"bv_misses", 48, 7},
     {"axi0", 13, 34}, {"axi1", 13, 35}, {"tp", 8, 4}, {"cmp", 26, 7},
+    {"input_prims", 6, 6},
 };
 #define LENGTH(a) (sizeof(a) / sizeof((a)[0]))
 enum { COUNT = LENGTH(a730) };
@@ -172,6 +174,7 @@ int main(int argc, char **argv) {
         // Omit VS and cache events so this probe only shares the two
         // selected groups' counters, plus the time and alignment signals.
         if (events[i].group == 48 || events[i].group == 49 || events[i].group == 9 ||
+            events[i].group == 6 ||
             events[i].group == 0 || (events[i].group == 10 && events[i].event < 39)) {
             errors[i] = ECANCELED;
             continue;
