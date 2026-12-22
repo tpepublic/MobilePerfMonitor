@@ -48,9 +48,10 @@ from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
-    from . import android_sampler, gpu_counters, gpu_feed, perfdog_gpu
+    from . import android_sampler, frame_metrics, gpu_counters, gpu_feed, perfdog_gpu
 else:
     import android_sampler
+    import frame_metrics
     import gpu_counters
     import gpu_feed
     import perfdog_gpu
@@ -65,10 +66,12 @@ DEFAULT_IOS_TOOL = os.environ.get("MOBILEPERFMONITOR_TIDEVICE",
                                   os.environ.get(LEGACY_NAME.upper() + "_TIDEVICE", "tidevice"))
 IOS_DEVICE_TRANSPORT = {}  # UDID -> usbmux / mobdev2, refreshed by discovery
 REFRESH_MS_DEFAULT = 16.7          # 默认 60Hz 帧预算
-JANK_MULT = 2.0                    # 帧间隔 > 2 个 VSYNC 预算 → jank 帧
-BIG_JANK_MS = 125.0                # PerfDog BigJank 口径
-DROP_DELTA = 8.0                   # PerfDog Drop 口径：相邻 1s FPS 点下降 > 8 帧
-SLOW_FRAME_MS = 50.0               # 官方慢帧定义（比前一帧慢 50ms 以上）
+# Older external skill versions read this constant to label the former
+# refresh-budget diagnostic. The Jank detector does not use it.
+LEGACY_VSYNC_MULT = 2.0
+JANK_MULT = LEGACY_VSYNC_MULT
+DROP_DELTA = 8.0
+SLOW_FRAME_MS = frame_metrics.SLOW_MS
 SAMPLE_INTERVAL_CHOICES = (0.5, 1.0, 2.0, 5.0)
 
 
@@ -883,44 +886,43 @@ def fmt_hms(seconds):
         return "%02d:%02d:%02d" % (h, m, sec)
     return "%02d:%02d" % (m, sec)
 
-def summarize(frame_times_ms, duration_s, refresh_ms=REFRESH_MS_DEFAULT, fps_points=None):
-    """根据帧间隔序列汇总指标。口径与 PerfDog 对齐：
-      avg FPS = 总帧数 / 时长；jank = 帧间隔 > 2×帧预算；big_jank = >125ms；
-      drop = 相邻 1s FPS 点下降 > 8；slow50 = 官方慢帧（≥50ms 间隔）占比。
-    """
+def summarize(frame_times_ms, duration_s, refresh_ms=REFRESH_MS_DEFAULT, fps_points=None,
+              *, counts=None, intervals=False):
+    """Legacy sessions counted the initial presentation. New ones store intervals."""
     n = len(frame_times_ms)
-    frames = n + 1 if n else 0           # 无帧间隔时不能凭空计入首帧
+    frames = n if intervals or not n else n + 1
     avg_fps = (frames / duration_s) if duration_s else 0.0
-    jank = sum(1 for t in frame_times_ms if t > JANK_MULT * refresh_ms)
-    big_jank = sum(1 for t in frame_times_ms if t > BIG_JANK_MS)
+    if counts is None:
+        detector = frame_metrics.JankDetector()
+        hits = [kind for kind in map(detector.push, frame_times_ms) if kind]
+        counts = (len(hits), hits.count(2))
     slow = sum(1 for t in frame_times_ms if t >= SLOW_FRAME_MS)
     fps_points = fps_points or []
     drop = sum(1 for i in range(1, len(fps_points)) if fps_points[i - 1] - fps_points[i] > DROP_DELTA)
     return {
         "frames": frames,
         "duration_s": round(duration_s, 2),
-        "avg_fps": round(avg_fps, 2),
+        "avg_fps": round(avg_fps, 3),
         "p95_frame_ms": round(percentile(frame_times_ms, 95), 2),
         "p99_frame_ms": round(percentile(frame_times_ms, 99), 2),
         "max_frame_ms": round(max(frame_times_ms), 2) if frame_times_ms else 0.0,
-        "jank": jank,
-        "big_jank": big_jank,
+        "jank": counts[0] if n else None,
+        "big_jank": counts[1] if n else None,
+        "jank_method": frame_metrics.JANK_METHOD if n else None,
         "slow50": slow,
         "slow50_pct": round(slow / n * 100, 2) if n else 0.0,
         "drop": drop,
     }
 
 
-def summarize_latency(ft, refresh_ms, stamps, rates):
+def summarize_latency(ft, refresh_ms, stamps, rates, *, counts=None, cuts=()):
     """Each saved row represents one measured interval, including its start.
     Exclude disabled periods from FPS and never infer a drop across a gap.
     """
     seconds = sum(ft) / 1000
-    result = summarize(ft, seconds, refresh_ms)
-    result["frames"] = len(ft)
-    result["avg_fps"] = round(len(ft) / seconds, 2) if seconds else 0.0
+    result = summarize(ft, seconds, refresh_ms, counts=counts, intervals=True)
     result["drop"] = sum(1 for i in range(1, min(len(stamps), len(rates)))
-                         if 0 < stamps[i] - stamps[i - 1] <= 1001
+                         if stamps[i] - stamps[i - 1] == 1000 and stamps[i] not in cuts
                          and rates[i - 1] - rates[i] > DROP_DELTA)
     return result
 
@@ -930,7 +932,7 @@ def summarize_timestats(samples, refresh_ms=REFRESH_MS_DEFAULT, fps_points=None)
     fps_points = fps_points or []
     duration = sum(max(0.0, float(s[4])) for s in samples)
     frames = sum(max(0, int(s[1] or 0)) for s in samples)
-    weighted = sum(float(s[2] or 0.0) * max(0.0, float(s[4])) for s in samples)
+    reported = [(float(s[2]), float(s[4])) for s in samples if s[2] is not None and s[4] > 0]
     hist = {}
     for sample in samples:
         for ms, count in (sample[3] or {}).items():
@@ -949,53 +951,42 @@ def summarize_timestats(samples, refresh_ms=REFRESH_MS_DEFAULT, fps_points=None)
         return float(max(hist))
     if frames == 0 and hist_count:
         frames = hist_count
-    has_reported_fps = any(s[2] is not None for s in samples)
-    avg = (weighted / duration if has_reported_fps and duration else
-           frames / duration if duration else
-           statistics.mean(fps_points) if fps_points else 0.0)
-    jank = sum(c for ms, c in hist.items() if ms > JANK_MULT * refresh_ms)
-    big = sum(c for ms, c in hist.items() if ms > BIG_JANK_MS)
+    frames_known = any(s[1] is not None or s[3] for s in samples)
+    avg = (sum(v * dt for v, dt in reported) / sum(dt for _, dt in reported) if reported else
+           frames / duration if duration and frames_known else
+           statistics.mean(fps_points) if fps_points else None)
     slow = sum(c for ms, c in hist.items() if ms >= SLOW_FRAME_MS)
     return {
         "frames": frames, "duration_s": round(duration, 2),
-        "avg_fps": round(avg, 2),
-        "p95_frame_ms": hist_percentile(95),
-        "p99_frame_ms": hist_percentile(99),
-        "max_frame_ms": float(max(hist)) if hist else 0.0,
-        "jank": jank, "big_jank": big, "slow50": slow,
+        "avg_fps": round(avg, 2) if avg is not None else None,
+        "p95_frame_ms": hist_percentile(95) if hist_count else None,
+        "p99_frame_ms": hist_percentile(99) if hist_count else None,
+        "max_frame_ms": float(max(hist)) if hist_count else None,
+        "jank": None, "big_jank": None, "slow50": slow if hist_count else None,
         "slow50_pct": round(slow / hist_count * 100, 2) if hist_count else 0.0,
-        "drop": sum(1 for a, b in zip(fps_points, fps_points[1:]) if a - b > DROP_DELTA),
+        "drop": None,
         "histogram_approximate": True,
-        "frames_known": any(s[1] is not None or s[3] for s in samples),
+        "frames_known": frames_known,
     }
 
 
 def summarize_ios_fps(samples, fps_points=None):
     """Core Animation reports sampled FPS; it does not expose frame/Jank counts."""
-    fps_points = fps_points or []
     values = [float(s[2]) for s in samples if s[2] is not None]
-    duration = sum(max(0.0, float(s[4])) for s in samples)
+    duration = sum(max(0.0, float(s[4])) for s in samples if s[2] is not None)
     avg = (sum(float(s[2]) * max(0.0, float(s[4])) for s in samples
                if s[2] is not None) / duration if duration else
-           statistics.mean(values) if values else 0.0)
+           statistics.mean(values) if values else None)
     return {"frames": 0, "frames_known": False, "duration_s": round(duration, 2),
-            "avg_fps": round(avg, 2), "p95_frame_ms": None,
+            "avg_fps": round(avg, 2) if avg is not None else None, "p95_frame_ms": None,
             "p99_frame_ms": None, "max_frame_ms": None,
-            "jank": 0, "big_jank": 0, "slow50": 0, "slow50_pct": 0,
-            "drop": sum(1 for a, b in zip(fps_points, fps_points[1:])
-                        if a - b > DROP_DELTA)}
+            "jank": None, "big_jank": None, "slow50": None, "slow50_pct": None,
+            "drop": None}
 
 
 def fps_per_second(presents):
-    """按 1 秒窗口聚合 FPS 点（PerfDog 采样口径）。presents 单位 ns。"""
-    if not presents:
-        return []
-    t0 = presents[0]
-    buckets = {}
-    for t in presents:
-        sec = int((t - t0) / 1e9)
-        buckets[sec] = buckets.get(sec, 0) + 1
-    return [buckets[i] for i in range(max(buckets) + 1)]
+    """Count interval endpoints in complete seconds, using the first endpoint as zero."""
+    return presentation_report([presents])["fps"]
 
 
 def fps_threshold_shares(fps_points):
@@ -1134,6 +1125,105 @@ def series_breaks(boundaries, key):
     if not isinstance(times, (list, tuple)):
         return []
     return [t for t in times if type(t) in (int, float) and math.isfinite(t)]
+
+
+def frame_report(series, meta, origin, start=None, end=None):
+    """Shared replay, selection and export path. Bounds are absolute milliseconds.
+
+    The screen/TimeStats sources timestamp their *end*. A range can only
+    include a whole such observation. Latency uses presentation timestamps,
+    never a join between relative seconds and cached device-clock FPS points.
+    """
+    source = "ios" if meta.get("platform") == "ios" else meta.get("source")
+    refresh = meta.get("refresh_ms") or REFRESH_MS_DEFAULT
+    aggregate = source in ("ios", "timestats")
+    ts = series.get("t", series.get("t_ms", []))
+    ft = series.get("ft", series.get("frame_ms", []))
+    stamps = series.get("fps_t", series.get("fps_ts_ms", []))
+    rates = series.get("fps", [])
+    breaks = series_breaks(meta.get("sample_breaks"), "fps")
+    context = meta.get("frame_context") or {}
+    selected = meta.get("selected_range_ms")
+    lo = start if start is not None else -math.inf
+    hi = end if end is not None else math.inf
+    if selected:
+        lo, hi = max(lo, selected[0]), min(hi, selected[1])
+    samples = []
+    windows = []
+    if not aggregate and (ft or "coverage_ms" in context):
+        timeline = frame_metrics.FrameTimeline(ts, ft, breaks, context)
+        grid = meta.get("fps_origin_ms", origin)
+        lo = max(origin, lo)
+        # For a whole session include the last endpoint, even on an exact
+        # second. Its final bin stays partial until observed through its end.
+        if not math.isfinite(hi):
+            last = timeline.times[-1] if timeline.times else lo
+            hi = grid + (math.floor((last - grid) / 1000) + 1) * 1000
+        i, j = bisect_left(timeline.times, lo), bisect_left(timeline.times, hi)
+        values = timeline.ft[i:j]
+        windows = list(timeline.windows(grid, lo, hi))
+        stamps = [w.start_ms for w in windows if w.fps is not None]
+        rates = [w.fps for w in windows if w.fps is not None]
+        # Even two touching full windows can straddle a segment change.
+        cuts = {a for a, _ in timeline.coverage[1:]}
+        stats = summarize_latency(values, refresh, stamps, rates,
+                                  counts=timeline.counts(i, j), cuts=cuts)
+        if not meta.get("frame_column") and values:
+            # v2 recordings before frame_column counted an initial frame.
+            duration = (timeline.times[j - 1] - timeline.times[i]) / 1000
+            stats.update(frames=len(values) + 1, duration_s=round(duration, 2),
+                         avg_fps=round((len(values) + 1) / duration, 3) if duration else None)
+        if not values:
+            stats.update(avg_fps=None, p95_frame_ms=None, p99_frame_ms=None, max_frame_ms=None)
+        context = timeline.context(lo, hi)
+    else:
+        samples = [r for r in series.get("timestats_samples", [])
+                   if r[4] > 0 and lo <= r[0] - r[4] * 1000 and r[0] <= hi]
+        if aggregate and series.get("timestats_samples"):
+            points = [(r[0], r[2]) for r in samples if r[2] is not None]
+        elif aggregate:
+            # No window duration was saved. Do not guess overlap in a selection.
+            points = list(zip(stamps, rates)) if lo == -math.inf and hi == math.inf else []
+        else:
+            points = [(t, v) for t, v in zip(stamps, rates)
+                      if lo <= t and t + 1000 <= hi and not any(t < b < t + 1000 for b in breaks)]
+        stamps, rates = [t for t, _ in points], [v for _, v in points]
+        stats = (summarize_ios_fps(samples, rates) if source == "ios"
+                 else summarize_timestats(samples, refresh, rates))
+        if not samples:
+            stats.update(avg_fps=round(statistics.mean(rates), 3) if rates else None,
+                         frames_known=False)
+    if len(stamps) < 2:
+        stats["drop"] = None
+    return dict(stats=stats, windows=windows, fps_t=stamps, fps=rates,
+                timestats_samples=samples, context=context)
+
+
+def selected_frames(snap, start=None, end=None):
+    return frame_report(snap["series"], snap["meta"], snap["t0"], start, end)
+
+
+def selection_stats(snap, start, end):
+    report = selected_frames(snap, start, end)
+    return dict(report["stats"], fps_shares=fps_threshold_shares(report["fps"]),
+                fps_samples=len(report["fps"]))
+
+
+def relative_range(origin, bounds):
+    if bounds is None:
+        return None, None
+    if not all(math.isfinite(x) for x in bounds) or not 0 <= bounds[0] < bounds[1]:
+        raise ValueError("时间区间应为非负的起点和更大的终点，单位为秒。")
+    result = tuple(origin + x * 1000 for x in bounds)
+    if not all(map(math.isfinite, result)) or result[1] <= result[0]:
+        raise ValueError("时间区间超出时间戳可表示的范围。")
+    return result
+
+
+def export_seconds(path, report, origin):
+    if not report["windows"]:
+        raise ValueError("没有可按上屏时间复算的逐帧数据。")
+    frame_metrics.write_seconds(path, report["windows"], origin)
 
 
 def per_frame_series(series, source, interval, clock=None, fps_breaks=()):
@@ -2071,38 +2161,58 @@ def recent_session_files(data_dir, remembered=(), limit=12):
     return result
 
 
-def slice_session_series(series, t0, t1):
-    """Keep samples and clipped interval marks inside a selected range."""
+def slice_session_series(series, t0, t1, report=None):
+    """Keep samples in [lo,hi), complete FPS windows and clipped interval marks."""
     lo, hi = sorted((float(t0), float(t1)))
     result = dict(series)
     frames = [(t, value) for t, value in zip(series.get("t_ms", []),
                                                series.get("frame_ms", []))
-              if lo <= t <= hi]
+              if lo <= t < hi]
     result["t_ms"] = [t for t, _value in frames]
     result["frame_ms"] = [value for _t, value in frames]
-    fps = [(t, value) for t, value in zip(series.get("fps_ts_ms", []),
-                                          series.get("fps", [])) if lo <= t <= hi]
-    result["fps_ts_ms"] = [t for t, _value in fps]
-    result["fps"] = [value for _t, value in fps]
+    if report is None:
+        source = "timestats" if series.get("timestats_samples") else "latency"
+        report = frame_report(series, {"source": source}, session_origin(series), lo, hi)
+    result["fps_ts_ms"] = report["fps_t"]
+    result["fps"] = report["fps"]
     for key, values in series.items():
         if key in ("t_ms", "frame_ms", "fps_ts_ms", "fps"):
             continue
-        if key in ("tags", "annotations"):
-            result[key] = [tag for tag in values if lo <= float(tag["t"]) <= hi]
+        if key == "timestats_samples":
+            result[key] = report["timestats_samples"]
+        elif key in ("tags", "annotations"):
+            result[key] = [tag for tag in values if lo <= float(tag["t"]) < hi]
         elif key == "interval_marks":
             clipped = []
             for mark in values:
                 start = float(mark["start_ms"])
                 end = float(mark["end_ms"]) if mark.get("end_ms") is not None else hi
-                if start <= hi and end >= lo:
+                if start < hi and end > lo:
                     item = dict(mark)
                     item["start_ms"] = max(start, lo)
                     item["end_ms"] = min(end, hi)
                     clipped.append(item)
             result[key] = clipped
         else:
-            result[key] = [row for row in values if row and lo <= float(row[0]) <= hi]
+            result[key] = [row for row in values if row and lo <= float(row[0]) < hi]
     return result
+
+
+def session_origin(series):
+    starts = [v[0] if k in ("t_ms", "fps_ts_ms") else v[0][0] for k, v in series.items()
+              if v and k not in ("frame_ms", "fps", "annotations", "tags", "interval_marks")]
+    return min(starts, default=0)
+
+
+def select_session(meta, series, start, end):
+    """Save the original grid and detector state without exporting out-of-range frames."""
+    lo, hi = sorted((start, end))
+    origin = meta.get("fps_origin_ms", session_origin(series))
+    report = frame_report(series, meta, origin, lo, hi)
+    clipped = dict(meta, selected_range_ms=[lo, hi])
+    if report["windows"]:
+        clipped.update(fps_origin_ms=origin, frame_context=report["context"])
+    return clipped, slice_session_series(series, lo, hi, report)
 
 
 # ---------------------------------------------------------------- UI 采集中枢
@@ -2816,10 +2926,9 @@ class CollectorHub:
             if pts:
                 return
         if not pts or pts[-1] == self.last_present:
+            # A stale/empty ring is not evidence of a measured zero-FPS second.
+            # A subsequent presentation will close any real idle windows.
             self._maybe_rebind_layer()
-            if self.last_present is not None:
-                if self._sec_start is not None:
-                    self._flush_fps_second(sent)
             return
         wall = time.time() * 1000
         if self.last_present is None or pts[-1] < self.last_present:
@@ -3356,68 +3465,58 @@ class CollectorHub:
 
     # -- 窗口切片与快照（内部保留全量数据，快照时按窗口切）
 
-    def _slice(self, seq, cutoff, all_data):
-        items = list(seq)
-        if all_data or not cutoff:
-            return items
-        out = []
-        for item in items:
-            if item[0] >= cutoff:
-                out.append(item)
-        return out
-
     def snapshot(self, all_data=False):
-        """Use the same FPS windows for the live view, session files and CSV."""
+        """Keep sensor joins on their native clock, then build the presentation grid."""
         recorded = self.replay_series
-        if recorded is None:
-            snap = self._live_snapshot(all_data)
-        else:
-            snap = self._replay_snapshot(all_data)
-        # A saved selection may exclude the FPS timestamp of its first or last sample.
-        # Keep recorded results intact and derive only missing series in older files.
+        snap = self._live_snapshot() if recorded is None else self._replay_snapshot()
+        s = snap["series"]
+        meta = snap["meta"] = dict(snap["meta"], sample_breaks=snap["sample_breaks"],
+                                  frame_column=snap["frame_column"])
+        source = meta.get("source", snap["source"])
+        meta["source"] = source
+        first, last = series_bounds_ms(s)
+        if first is None:
+            first = last = snap["t0"]
+        selected = meta.get("selected_range_ms")
+        origin = selected[0] if selected else meta.get("fps_origin_ms", first)
+        snap["t0"] = origin
         if recorded is None or any(key not in recorded for key in FRAME_METRICS):
-            source = snap["meta"].get("source", snap["source"])
-            interval = snap["meta"].get("interval") or self.interval
-            breaks = series_breaks(snap.get("sample_breaks"), "fps")
-            for key, rows in per_frame_series(snap["series"], source, interval,
-                                              snap["meta"].get("device_clock"), breaks).items():
+            breaks = series_breaks(snap["sample_breaks"], "fps")
+            for key, rows in per_frame_series(s, source, meta.get("interval") or self.interval,
+                                              meta.get("device_clock"), breaks).items():
                 if recorded is None or key not in recorded:
-                    snap["series"][key] = rows
-        if snap["meta"].get("platform") != "ios" and self.source != "ios":
-            first, last = series_bounds_ms(snap["series"])
-            if first is not None:
-                snap["t0"] = first
-                snap["elapsed_s"] = round((last - first) / 1000, 2)
+                    s[key] = rows
+        cutoff = None
+        if not all_data:
+            now = last if recorded is not None else time.time() * 1000
+            cutoff = now - self.window_s * 1000
+        report = selected_frames(snap, cutoff)
+        if cutoff is not None:
+            i = bisect_left(s["t"], cutoff)
+            s["t"], s["ft"] = s["t"][i:], s["ft"][i:]
+            for key, values in s.items():
+                if key not in ("t", "ft", "fps_t", "fps", "timestats_samples"):
+                    s[key] = [p for p in values if p[0] >= cutoff]
+            if report["context"]:
+                meta["frame_context"] = report["context"]
+        if report["windows"]:
+            meta.setdefault("fps_origin_ms", origin)
+        for key in ("fps_t", "fps", "timestats_samples"):
+            s[key] = report[key]
+        snap["stats"] = report["stats"]
+        snap["fps_current"] = s["fps"][-1] if s["fps"] else None
+        snap["elapsed_s"] = round(max(0, last - (max(cutoff, origin) if cutoff is not None else origin)) / 1000, 2)
         return snap
 
-    def _live_snapshot(self, all_data):
+    def _live_snapshot(self):
         with self.lock:
-            cutoff = (time.time() * 1000 - self.window_s * 1000) if not all_data else 0
-            frames = self._slice(self.frames, cutoff, all_data)
-            fps_points = self._slice(self.fps_points, cutoff, all_data)
-            power_points = self._slice(self.power_points, cutoff, all_data)
-            ts_samples = self._slice(self.timestats_samples, cutoff, all_data)
+            frames = list(self.frames)
+            fps_points = list(self.fps_points)
+            power_points = list(self.power_points)
+            ts_samples = list(self.timestats_samples)
             ft = [f[2] for f in frames]
             fps_ts = [p[0] for p in fps_points]
             fps_v = [p[1] for p in fps_points]
-            if len(frames) >= 2:
-                elapsed = (frames[-1][0] - frames[0][0]) / 1000
-            else:
-                elapsed = 0.0
-            if self.source in ("timestats", "ios"):
-                stats = (summarize_ios_fps(ts_samples, fps_v) if self.source == "ios" else
-                         summarize_timestats(ts_samples, self.refresh_ms, fps_v))
-                elapsed = max(0.0, ((fps_ts[-1] if fps_ts else time.time() * 1000)
-                                     - self.started_at * 1000) / 1000.0)
-            else:
-                stats = summarize_latency(ft, self.refresh_ms, fps_ts, fps_v)
-            # 当前 FPS：latency 用最近 1 秒实际呈现帧数（滚动窗口），
-            # timestats 用最新一次 dump 的 avg FPS 聚合点。
-            if self.source in ("timestats", "ios"):
-                fps_current = fps_v[-1] if fps_v else 0.0
-            else:
-                t_now = time.time() * 1000
-                fps_current = round(sum(1 for f in self.frames if f[0] >= t_now - 1000), 1)
             return {
                 "source": self.source,
                 "meta": {"pkg": self.pkg, "layer": self.layer,
@@ -3429,8 +3528,6 @@ class CollectorHub:
                 "error": self.error,
                 "warning": self.warning,
                 "t0": frames[0][0] if frames else (fps_ts[0] if fps_ts else self.started_at * 1000),
-                "elapsed_s": round(elapsed, 2),
-                "fps_current": fps_current,
                 "chip": self.chip_info,
                 "gpu_available": self.gpu_available,
                 "gpu_freq_available": self.gpu_freq_available,
@@ -3458,34 +3555,33 @@ class CollectorHub:
                     "fps": fps_v,
                     "timestats_samples": [list(x) for x in ts_samples],
                     "power": [list(p) for p in power_points],
-                    "cpu_freq": [list(x) for x in self._slice(self.cpu_freq_points, cutoff, all_data)],
-                    "cpu_core_usage": [list(x) for x in self._slice(self.cpu_core_usage_points, cutoff, all_data)],
-                    "cpu_usage": [list(x) for x in self._slice(self.cpu_usage_points, cutoff, all_data)],
-                    "app_cpu": [list(x) for x in self._slice(self.app_cpu_points, cutoff, all_data)],
-                    "app_rss": [list(x) for x in self._slice(self.app_rss_points, cutoff, all_data)],
-                    "app_threads": [list(x) for x in self._slice(self.app_thread_points, cutoff, all_data)],
-                    "app_memory": [list(x) for x in self._slice(self.app_memory_points, cutoff, all_data)],
-                    "thread_cpu": [list(x) for x in self._slice(self.thread_cpu_points, cutoff, all_data)],
-                    "battery_temp": [list(x) for x in self._slice(self.battery_temp_points, cutoff, all_data)],
-                    "thermal": [list(x) for x in self._slice(self.thermal_points, cutoff, all_data)],
-                    "thermal_status": [list(x) for x in self._slice(self.thermal_status_points, cutoff, all_data)],
-                    "brightness": [list(x) for x in self._slice(self.brightness_points, cutoff, all_data)],
-                    "refresh_rate": [list(x) for x in self._slice(self.refresh_points, cutoff, all_data)],
-                    "battery_level": [list(x) for x in self._slice(self.battery_level_points, cutoff, all_data)],
-                    "cpu_limits": [list(x) for x in self._slice(self.cpu_limit_points, cutoff, all_data)],
-                    "gpu_freq": [list(x) for x in self._slice(self.gpu_freq_points, cutoff, all_data)],
-                    "gpu_usage": [list(x) for x in self._slice(self.gpu_usage_points, cutoff, all_data)],
-                    **{key: [list(x) for x in self._slice(points, cutoff, all_data)]
+                    "cpu_freq": [list(x) for x in self.cpu_freq_points],
+                    "cpu_core_usage": [list(x) for x in self.cpu_core_usage_points],
+                    "cpu_usage": [list(x) for x in self.cpu_usage_points],
+                    "app_cpu": [list(x) for x in self.app_cpu_points],
+                    "app_rss": [list(x) for x in self.app_rss_points],
+                    "app_threads": [list(x) for x in self.app_thread_points],
+                    "app_memory": [list(x) for x in self.app_memory_points],
+                    "thread_cpu": [list(x) for x in self.thread_cpu_points],
+                    "battery_temp": [list(x) for x in self.battery_temp_points],
+                    "thermal": [list(x) for x in self.thermal_points],
+                    "thermal_status": [list(x) for x in self.thermal_status_points],
+                    "brightness": [list(x) for x in self.brightness_points],
+                    "refresh_rate": [list(x) for x in self.refresh_points],
+                    "battery_level": [list(x) for x in self.battery_level_points],
+                    "cpu_limits": [list(x) for x in self.cpu_limit_points],
+                    "gpu_freq": [list(x) for x in self.gpu_freq_points],
+                    "gpu_usage": [list(x) for x in self.gpu_usage_points],
+                    **{key: [list(x) for x in points]
                        for key, points in self.gpu_points.items()},
-                    POLYGON_WINDOW: [list(x) for x in self._slice(self.polygon_windows, cutoff, all_data)],
+                    POLYGON_WINDOW: [list(x) for x in self.polygon_windows],
                     gpu_counters.kgsl.READ_COVERAGE: [
-                        list(x) for x in self._slice(self.gpu_read_coverage, cutoff, all_data)],
-                    "network": [list(x) for x in self._slice(self.network_points, cutoff, all_data)],
+                        list(x) for x in self.gpu_read_coverage],
+                    "network": [list(x) for x in self.network_points],
                 },
-                "stats": stats,
             }
 
-    def _replay_snapshot(self, all_data=False):
+    def _replay_snapshot(self):
         s = self.replay_series
         ft = s.get("frame_ms", [])
         fps_ts = s.get("fps_ts_ms", [])
@@ -3510,62 +3606,6 @@ class CollectorHub:
         gpu_usage = s.get("gpu_usage", [])
         network = s.get("network", [])
         ts_samples = s.get("timestats_samples", [])
-        if not all_data:
-            latest = max([seq[-1][0] if seq and isinstance(seq[-1], (list, tuple))
-                          else seq[-1] if seq else 0
-                          for seq in (t_ms, fps_ts, power, cpu_freq, cpu_core_usage, cpu_usage,
-                                      app_cpu, app_rss, app_threads, app_memory, thread_cpu,
-                                      ue_threads,
-                                      battery_temp, thermal,
-                                       gpu_freq, gpu_usage, network, ts_samples) +
-                          tuple(status_series.values())])
-            cutoff = latest - self.window_s * 1000
-            frame_pairs = [(t, value) for t, value in zip(t_ms, ft) if t >= cutoff]
-            t_ms = [x[0] for x in frame_pairs]
-            ft = [x[1] for x in frame_pairs]
-            fps_pairs = [(t, value) for t, value in zip(fps_ts, fps_v) if t >= cutoff]
-            fps_ts = [x[0] for x in fps_pairs]
-            fps_v = [x[1] for x in fps_pairs]
-            power = [p for p in power if p[0] >= cutoff]
-            cpu_freq = [p for p in cpu_freq if p[0] >= cutoff]
-            cpu_core_usage = [p for p in cpu_core_usage if p[0] >= cutoff]
-            cpu_usage = [p for p in cpu_usage if p[0] >= cutoff]
-            app_cpu = [p for p in app_cpu if p[0] >= cutoff]
-            app_rss = [p for p in app_rss if p[0] >= cutoff]
-            app_threads = [p for p in app_threads if p[0] >= cutoff]
-            app_memory = [p for p in app_memory if p[0] >= cutoff]
-            thread_cpu = [p for p in thread_cpu if p[0] >= cutoff]
-            ue_threads = [p for p in ue_threads if p[0] >= cutoff]
-            battery_temp = [p for p in battery_temp if p[0] >= cutoff]
-            thermal = [p for p in thermal if p[0] >= cutoff]
-            status_series = {key: [p for p in seq if p[0] >= cutoff]
-                             for key, seq in status_series.items()}
-            gpu_freq = [p for p in gpu_freq if p[0] >= cutoff]
-            gpu_usage = [p for p in gpu_usage if p[0] >= cutoff]
-            network = [p for p in network if p[0] >= cutoff]
-            ts_samples = [p for p in ts_samples if p[0] >= cutoff]
-        timeline = t_ms or fps_ts
-        if not timeline:
-            counters = [seq for seq in (power, cpu_freq, cpu_core_usage, cpu_usage, app_cpu,
-                         app_rss, app_threads, app_memory, thread_cpu, battery_temp, thermal,
-                         gpu_freq, gpu_usage, network, *status_series.values()) if seq]
-            if counters:
-                timeline = [min(seq[0][0] for seq in counters), max(seq[-1][0] for seq in counters)]
-        t0 = timeline[0] if timeline else 0
-        elapsed = (timeline[-1] - t0) / 1000 if len(timeline) >= 2 else 0.0
-        if self.replay_meta.get("source") == "ios":
-            stats = summarize_ios_fps(ts_samples, fps_v)
-        elif self.replay_meta.get("source") == "timestats":
-            stats = summarize_timestats(ts_samples,
-                                        self.replay_meta.get("refresh_ms") or REFRESH_MS_DEFAULT,
-                                        fps_v)
-        elif self.replay_meta.get("frame_column"):
-            stats = summarize_latency(ft, self.replay_meta.get("refresh_ms") or REFRESH_MS_DEFAULT,
-                                      fps_ts, fps_v)
-        else:
-            stats = summarize(ft, elapsed,
-                              self.replay_meta.get("refresh_ms") or REFRESH_MS_DEFAULT,
-                              fps_v)
         return {
             "source": "replay",
             "meta": self.replay_meta,
@@ -3573,9 +3613,7 @@ class CollectorHub:
             "paused": False,
             "error": None,
             "warning": None,
-            "t0": t0,
-            "elapsed_s": round(elapsed, 2),
-            "fps_current": fps_v[-1] if fps_v else 0.0,
+            "t0": 0,
             "chip": self.replay_meta.get("chip"),
             "gpu_available": self.replay_meta.get("gpu_available"),
             "gpu_freq_available": self.replay_meta.get("gpu_freq_available"),
@@ -3615,7 +3653,6 @@ class CollectorHub:
                 "gpu_usage": gpu_usage,
                 "network": network,
             },
-            "stats": stats,
         }
 
 
@@ -4117,6 +4154,15 @@ def serve_ui(hub, port, echarts_path, save_path=None, open_browser=True):
                 except Exception as e:  # noqa: BLE001
                     self._send(500, json.dumps({"error": str(e)}).encode("utf-8"),
                                "application/json; charset=utf-8")
+            elif path == "/api/selection":
+                try:
+                    start, end = (float(params[k][0]) for k in ("start", "end"))
+                    if not (math.isfinite(start) and math.isfinite(end) and start < end):
+                        raise ValueError
+                    data = selection_stats(hub.snapshot(all_data=True), start, end)
+                    self._send(200, json.dumps(data).encode("utf-8"), "application/json")
+                except (ValueError, KeyError):
+                    self._send(400, b'{"error":"invalid range"}', "application/json")
             elif path == "/api/devices":
                 try:
                     self._send(200, json.dumps(get_devices(hub.adb)).encode("utf-8"),
@@ -4213,7 +4259,7 @@ def serve_ui(hub, port, echarts_path, save_path=None, open_browser=True):
                             "source": hub.source, "interval": hub.interval,
                             "window_s": hub.window_s, "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
                     snap = hub.snapshot(all_data=True)
-                    meta["refresh_ms"] = snap["meta"].get("refresh_ms")
+                    meta.update(snap["meta"])
                     series = {"t_ms": snap["series"]["t"], "frame_ms": snap["series"]["ft"],
                               "fps_ts_ms": snap["series"]["fps_t"], "fps": snap["series"]["fps"],
                               "power": snap["series"]["power"],
@@ -4298,6 +4344,7 @@ def export_csv(hub, tags=None, interval_marks=None):
     windows = s.get("timestats_samples") or []
     if windows:
         columns.extend(("window_frames", "window_fps", "window_histogram_ms", "window_duration_s"))
+    columns.extend(("fps_start_ms", "fps_end_ms", "frame_metadata"))
     rows = {}
     def put(t, key, value):
         # Preserve repeated timestamps within one series after a clock correction.
@@ -4308,8 +4355,13 @@ def export_csv(hub, tags=None, interval_marks=None):
                 row[key] = value
                 return
         group.append({key: value})
+    lengths = {w[0]: w[4] * 1000 for w in windows}
+    aggregate = snap["meta"].get("source") in ("timestats", "ios") or ios
     for t, fps in zip(s.get("fps_t", []), s.get("fps", [])):
         put(t, "fps", fps)
+        if not aggregate or t in lengths:
+            put(t, "fps_start_ms", t - lengths[t] if aggregate else t)
+            put(t, "fps_end_ms", t if aggregate else t + 1000)
     for t, ft in zip(s.get("t", []), s.get("ft", [])):
         if ft:  # timestats 的占位 0 不是逐帧时间
             put(t, "frame_time_ms", ft)
@@ -4413,6 +4465,15 @@ def export_csv(hub, tags=None, interval_marks=None):
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(columns)
+    # Store continuity once. A trimmed CSV otherwise loses the preceding
+    # baseline and evidence that its last second was observed through the cut.
+    metadata = {k: snap["meta"][k] for k in ("fps_origin_ms", "selected_range_ms", "frame_context")
+                if k in snap["meta"]}
+    breaks = series_breaks(snap.get("sample_breaks"), "fps")
+    if breaks:
+        metadata["sample_breaks"] = {"fps": breaks}
+    if rows and metadata:
+        rows[min(rows)][0]["frame_metadata"] = json.dumps(metadata, separators=(",", ":"))
     # The replay budget is a session property, independent of display Hz samples.
     refresh = snap["meta"].get("refresh_ms")
     for t in sorted(rows):
@@ -4497,6 +4558,7 @@ class ChartViewState(object):
         self.min_span_ms = 2000.0
         self.data_start_ms = None
         self.data_end_ms = None
+        self.origin_ms = None
 
     def reset(self):
         self.span_ms = None
@@ -4621,6 +4683,9 @@ class NativeChart(object):
     def _selection_lines(self):
         if self.selected_range is None:
             return []
+        if self.title == "FPS":
+            # The caller already filtered whole windows, including end-labelled samples.
+            return list(self.selection_extra)
         start, end = self.selected_range
         unit = "" if self.title == "系统热状态" else self._short_unit().strip()
         lines = []
@@ -4628,7 +4693,7 @@ class NativeChart(object):
         def add(name, values, value_unit):
             samples = []
             for t, value in zip(self.t, values):
-                if not start <= t <= end or value is None:
+                if not start <= t < end or value is None:
                     continue
                 try:
                     number = float(value)
@@ -4673,8 +4738,11 @@ class NativeChart(object):
         box_y = top + 7
         canvas.create_rectangle(box_x, box_y, box_x + box_width, box_y + box_height,
                                 fill="#262b34", outline="#00a86b")
-        canvas.create_text(box_x + 6, box_y + 4, anchor="nw",
-                           text="选中 %.1fs · 均/低/高" % ((end - start) / 1000.0),
+        header = "选中 %.1fs · 均/低/高" % ((end - start) / 1000.0)
+        if self.title == "FPS" and self.view.origin_ms is not None:
+            header = "[%.3f, %.3f) s" % ((start - self.view.origin_ms) / 1000,
+                                         (end - self.view.origin_ms) / 1000)
+        canvas.create_text(box_x + 6, box_y + 4, anchor="nw", text=header,
                            fill="#dce4ee", font=("Segoe UI", 8, "bold"))
         for index, line in enumerate(lines):
             col, row = divmod(index, rows)
@@ -4908,7 +4976,7 @@ class NativeChart(object):
         pad = max((ymax - ymin) * 0.08, 1.0)
         ymax += pad
         if self.title == "FPS":
-            ymax = min(max(ymax, 5.0), 60.0)   # Y 轴封顶 60（60FPS 游戏曲线更清晰）
+            ymax = max(60.0, max(numeric) * 1.08)
         elif self.title == "FrameTime":
             ymax = min(max(ymax, 50.0), 250.0)
 
@@ -4920,7 +4988,7 @@ class NativeChart(object):
             c.create_text(left - 7, y, anchor="e", text="%.0f" % yv,
                           fill="#7c8694", font=("Segoe UI", 8))
         c.create_line(left, bottom, right, bottom, fill="#46505d")
-        origin = self._time_extent()[0]
+        origin = self.view.origin_ms if self.view.origin_ms is not None else self._time_extent()[0]
         c.create_text(left, bottom + 14, anchor="w", text="+%.1fs" % max(0.0, (xlo - origin) / 1000.0),
                       fill="#7c8694", font=("Segoe UI", 8))
         c.create_text(right, bottom + 14, anchor="e", text="+%.1fs" % max(0.0, (xhi - origin) / 1000.0),
@@ -4985,6 +5053,9 @@ class NativeChart(object):
                 hy = self._value_for(float(hit[1]), ymin, ymax, top, bottom)
                 c.create_oval(hx - 3, hy - 3, hx + 3, hy + 3, fill=self.color, outline="#ffffff")
             tip = "%+.1fs  %s" % (max(0.0, (hit_t - origin) / 1000.0), label)
+            if self.title == "FPS" and getattr(self, "presentation_windows", False) and hit_t == hit[0]:
+                second = (hit_t - origin) / 1000
+                tip = "[%.3f, %.3f) s  %s" % (second, second + 1, label)
             if hit_t in self.sample_coverage:
                 tip += "  覆盖 " + gpu_read_coverage_label(self.sample_coverage[hit_t])
             tip_w = 8 + sum(12 if ord(ch) > 127 else 7 for ch in tip)
@@ -5059,7 +5130,7 @@ class NativeChart(object):
             c.create_text(left - 7, y, anchor="e", text="%.0f" % yv,
                           fill="#7c8694", font=("Segoe UI", 8))
         c.create_line(left, bottom, right, bottom, fill="#46505d")
-        origin = self._time_extent()[0]
+        origin = self.view.origin_ms if self.view.origin_ms is not None else self._time_extent()[0]
         c.create_text(left, bottom + 14, anchor="w", text="+%.1fs" % max(0.0, (xlo - origin) / 1000.0),
                       fill="#7c8694", font=("Segoe UI", 8))
         c.create_text(right, bottom + 14, anchor="e", text="+%.1fs" % max(0.0, (xhi - origin) / 1000.0),
@@ -5634,7 +5705,7 @@ class NativeFPSApp(object):
         metrics_grid.pack(fill="x")
         metrics_grid.columnconfigure(0, weight=1, uniform="metrics")
         metrics_grid.columnconfigure(1, weight=1, uniform="metrics")
-        metrics = (("fps_now", "当前 FPS"), ("avg_fps", "Avg FPS"),
+        metrics = (("fps_now", "最近窗口 FPS"), ("avg_fps", "Avg FPS"),
                    ("frames", "总帧数"), ("time", "时长"))
         for index, (key, label) in enumerate(metrics):
             card = ttk.Frame(metrics_grid, style="Card.TFrame", padding=(3, 2))
@@ -7423,37 +7494,24 @@ class NativeFPSApp(object):
         if t1 <= t0:
             return
         self.selected_range = (t0, t1)
-        snap = self.hub.snapshot(all_data=self.full_var.get())
-        series = snap["series"]
-        ft = [series["ft"][i] for i, t in enumerate(series["t"])
-              if t0 <= t <= t1 and i < len(series["ft"])]
-        fps = [series["fps"][i] for i, t in enumerate(series["fps_t"])
-               if t0 <= t <= t1 and i < len(series["fps"])]
-        refresh = snap["meta"].get("refresh_ms") or REFRESH_MS_DEFAULT
-        source = snap["meta"].get("source") if snap["source"] == "replay" else snap["source"]
-        if source == "ios":
-            samples = [p for p in series.get("timestats_samples", []) if t0 <= p[0] <= t1]
-            stats = summarize_ios_fps(samples, fps)
-        elif source == "timestats":
-            samples = [p for p in series.get("timestats_samples", []) if t0 <= p[0] <= t1]
-            stats = summarize_timestats(samples, refresh, fps)
-        elif snap.get("frame_column"):
-            stats = summarize_latency(ft, refresh, [t for t in series["fps_t"] if t0 <= t <= t1], fps)
-        else:
-            stats = summarize(ft, max((t1 - t0) / 1000.0, 0.0), refresh, fps)
-        frame_text = str(stats["frames"]) if stats.get("frames_known", True) else "未知"
-        fps_details = ["帧%s · Avg %.1f FPS" % (frame_text, stats["avg_fps"])]
-        shares = fps_threshold_shares(fps)
-        for threshold, share in zip((18, 25), shares or (None, None)):
-            fps_details.append("FPS≥%d %s（采样点）" % (
-                threshold, "%.1f%%" % share if share is not None else "--"))
+        snap = self.hub.snapshot(all_data=True)
+        report = selected_frames(snap, t0, t1)
+        stats = report["stats"]
+        fps = report["fps"]
+        frame_text = str(stats["frames"]) if stats.get("frames_known", True) else "--"
+        fps_details = ["帧%s · Avg %s FPS" % (frame_text, metric_text(stats["avg_fps"]))]
+        if fps:
+            fps_details.append("均%.1f · 低%g · 高%g FPS" % (statistics.mean(fps), min(fps), max(fps)))
+        for threshold, share in zip((18, 25), fps_threshold_shares(fps) or (None, None)):
+            fps_details.append("FPS≥%d %s（%d 窗）" % (
+                threshold, "%.1f%%" % share if share is not None else "--", len(fps)))
         if stats.get("p95_frame_ms") is not None:
             fps_details.append("帧耗时 P95 %.1fms" % stats["p95_frame_ms"])
-        if source == "ios":
-            fps_details.append("iOS Core Animation 采样；逐帧 Jank 不可用")
+        if stats.get("jank") is None:
+            fps_details.append("Jank / BigJank 不可用")
         else:
-            fps_details.append("Jank %s · BigJank %s · Drop %s" % (
-                stats.get("jank", 0), stats.get("big_jank", 0), stats.get("drop", 0)))
+            fps_details.append("Jank %s · BigJank %s（估算）" % (stats["jank"], stats["big_jank"]))
+            fps_details.append("Drop %s · 仅完整秒" % metric_text(stats["drop"]))
         note = self._selected_range_note()
         if note:
             fps_details.append("区间备注: %s" % note["text"][:28])
@@ -7647,8 +7705,8 @@ class NativeFPSApp(object):
             self.mark_button.configure(state="normal" if snap.get("running") else "disabled")
             s = snap["series"]
             st = snap["stats"]
-            self.metric_vars["fps_now"].set(str(snap.get("fps_current", "-")))
-            self.metric_vars["avg_fps"].set(str(st["avg_fps"]))
+            self.metric_vars["fps_now"].set(metric_text(snap.get("fps_current")))
+            self.metric_vars["avg_fps"].set(metric_text(st["avg_fps"]))
             self.metric_vars["frames"].set(str(st["frames"]) if st.get("frames_known", True)
                                             else "--")
             self.metric_vars["time"].set(fmt_hms(snap["elapsed_s"]))
@@ -7700,6 +7758,7 @@ class NativeFPSApp(object):
                 float(getattr(self.hub, "window_s", None) or 300.0) * 1000.0, 1000.0)
             # 所有图表用这份快照的同一时间边界；各指标采样时刻并不相同。
             self.view_state.data_start_ms, self.view_state.data_end_ms = series_bounds_ms(s)
+            self.view_state.origin_ms = snap["t0"]
 
             def _safe_set(tag, fn):
                 # 单个图表更新异常不影响其它图表（避免一处报错导致后面全部停更）
@@ -7718,8 +7777,13 @@ class NativeFPSApp(object):
                 if key == TRIANGLES_PER_FRAME:
                     gaps.extend(series_breaks(snap.get("gpu_breaks"), POLYGON_RATE))
                 chart.sample_breaks = sorted(gaps)
-            if snap.get("frame_column") == 2:
-                self.fps_chart.hint = "设备未提供上屏时间，使用帧就绪时间"
+            self.fps_chart.presentation_windows = bool(s.get("ft")) and meta.get("source") not in ("ios", "timestats")
+            if platform != "ios" and meta.get("source") == "timestats":
+                self.fps_chart.hint = "聚合窗口终点 · Jank 不可用"
+            elif platform != "ios" and s.get("ft"):
+                self.fps_chart.hint = ("帧就绪时间" if snap.get("frame_column") == 2 else "上屏时间") + " · [起点, 起点+1s)"
+                self.fps_chart.sample_breaks = sorted(list(self.fps_chart.sample_breaks) +
+                    [b for a, b in zip(s["fps_t"], s["fps_t"][1:]) if b - a > 1000])
             _safe_set("FPS", lambda: self.fps_chart.set_data(s.get("fps_t"), s.get("fps"), refresh))
             powers = s.get("power") or []
             ac = s.get("app_cpu") or []
@@ -7999,7 +8063,7 @@ class NativeFPSApp(object):
     def _session_payload(self):
         # 生成全量会话，供自动保存和区间导出复用。
         snap = self.hub.snapshot(all_data=True)
-        meta = dict(self.hub.replay_meta or {})
+        meta = dict(snap["meta"])
         meta.update({"device": self.hub.serial or meta.get("device"),
                      "pkg": self.hub.pkg or meta.get("pkg"),
                      "layer": self.hub.layer or meta.get("layer"),
@@ -8061,10 +8125,9 @@ class NativeFPSApp(object):
             return None
         t0, t1 = self.selected_range
         meta, series = self._session_payload()
-        selected = slice_session_series(series, t0, t1)
+        meta, selected = select_session(meta, series, t0, t1)
         if not any(selected.values()):
             return None
-        meta["selected_range_ms"] = [t0, t1]
         return meta, selected
 
     def _copy_selected_interval(self):
@@ -8246,22 +8309,22 @@ UI_HTML = """<!DOCTYPE html>
     <div class="card"><div class="k">Avg FPS</div><div class="v" id="cAvg">-</div></div>
     <div class="card"><div class="k">P95 帧间隔</div><div class="v" id="cP95">-</div></div>
     <div class="card"><div class="k">P99 帧间隔</div><div class="v" id="cP99">-</div></div>
-    <div class="card"><div class="k">Jank</div><div class="v" id="cJank">-</div></div>
-    <div class="card"><div class="k">BigJank</div><div class="v" id="cBig">-</div></div>
+    <div class="card"><div class="k">Jank（估算）</div><div class="v" id="cJank">-</div></div>
+    <div class="card"><div class="k">BigJank（估算）</div><div class="v" id="cBig">-</div></div>
     <div class="card"><div class="k">Drop</div><div class="v" id="cDrop">-</div></div>
     <div class="card"><div class="k">总帧数</div><div class="v" id="cFrames">-</div></div>
     <div class="card"><div class="k">时长</div><div class="v" id="cTime">-</div></div>
     <div class="card sel"><div class="k">选中区间(拖选)</div><div class="v" id="cSel" style="font-size:13px;">未选择</div></div>
   </div>
 
-  <div class="panel"><h2>FPS（1s 聚合点，同 PerfDog 口径；蓝色区间为鼠标拖选区域）</h2><div id="fpsChart" class="chart" style="height:240px;"></div></div>
-  <div class="panel"><h2>FrameTime（逐帧上屏间隔 ms，红线=帧预算，橙线=2×预算）</h2><div id="ftChart" class="chart" style="height:200px;"></div></div>
+  <div class="panel"><h2>FPS（逐帧模式标记完整秒起点，聚合模式标记采样终点）</h2><div id="fpsChart" class="chart" style="height:240px;"></div></div>
+  <div class="panel"><h2>FrameTime（ms）· MPM 卡顿估算还需超过前三帧均值的两倍，命中后重建基线</h2><div id="ftChart" class="chart" style="height:200px;"></div></div>
   <div class="panel"><h2>功耗 / 电流（mW 与 mA，来自系统电池节点）</h2><div id="pwChart" class="chart" style="height:220px;"></div></div>
 
   <div class="ctrl">
     <label>刷新间隔</label>
     <select id="intervalSel"><option value="500">0.5s</option><option value="1000" selected>1s</option><option value="2000">2s</option><option value="5000">5s</option></select>
-    <button id="btnPause">暂停</button>
+    <button id="btnPause">暂停刷新</button>
     <button id="btnSave">保存数据</button>
     <button id="btnExport">导出 CSV</button>
     <label><input type="checkbox" id="chkFull">显示全部数据</label>
@@ -8273,31 +8336,13 @@ UI_HTML = """<!DOCTYPE html>
 (function () {
   var all = { t: [], ft: [], fpsT: [], fps: [], pw: [] };
   var intervalMs = 1000, paused = false, fullView = false;
-  var refreshMs = 16.7;
+  var selectionId = 0, originMs = 0;
   var fpsChart = echarts.init(document.getElementById('fpsChart'));
   var ftChart = echarts.init(document.getElementById('ftChart'));
   var pwChart = echarts.init(document.getElementById('pwChart'));
   window.addEventListener('resize', function () { fpsChart.resize(); ftChart.resize(); pwChart.resize(); });
 
-  function pct(arr, p) {
-    if (!arr.length) return 0;
-    var s = arr.slice().sort(function (a, b) { return a - b; });
-    return s[Math.min(s.length - 1, Math.round(p / 100 * (s.length - 1)))];
-  }
-  function intervalStats(ft) {
-    var jank = 0, big = 0, slow = 0;
-    ft.forEach(function (t) {
-      if (t > 2 * refreshMs) jank++;
-      if (t > 125) big++;
-      if (t >= 50) slow++;
-    });
-    return {
-      n: ft.length,
-      avg: ft.length ? (1000 * ft.length / ft.reduce(function (a, b) { return a + b; }, 0)) : 0,
-      p95: pct(ft, 95), p99: pct(ft, 99),
-      jank: jank, big: big, slow: slow
-    };
-  }
+  function metric(x, unit) { return x == null ? '--' : x + (unit || ''); }
 
   function baseOpt(title, yName) {
     return {
@@ -8312,8 +8357,19 @@ UI_HTML = """<!DOCTYPE html>
 
   function buildFpsOpt(t, v, src) {
     var o = baseOpt('FPS', 'FPS');
-    o.series = [{ name: 'FPS', type: 'line', showSymbol: false, smooth: true,
-      data: v.map(function (x, i) { return [t[i], x]; }),
+    if (src === 'latency') o.tooltip.formatter = function (items) {
+      var point = items[0] && items[0].value;
+      if (!point || point[1] == null) return '无完整窗口';
+      var start = (point[0] - originMs) / 1000;
+      return '[' + start.toFixed(3) + ', ' + (start + 1).toFixed(3) + ') s · ' + point[1] + ' FPS';
+    };
+    var data = [];
+    v.forEach(function (x, i) {
+      if (i && src === 'latency' && t[i] - t[i-1] > 1000) data.push([t[i-1] + 1000, null]);
+      data.push([t[i], x]);
+    });
+    o.series = [{ name: 'FPS', type: 'line', showSymbol: false, smooth: false,
+      data: data,
       lineStyle: { color: '#00d27a', width: 2 }, areaStyle: { color: 'rgba(0,210,122,0.15)' } }];
     o.series[0].markLine = {
       silent: true, symbol: 'none',
@@ -8341,8 +8397,8 @@ UI_HTML = """<!DOCTYPE html>
     o.series[0].markLine = {
       silent: true, symbol: 'none',
       data: [
-        { yAxis: 16.7, lineStyle: { color: 'rgba(245,63,63,0.55)', type: 'dashed' }, label: { color: '#f53f3f', formatter: '16.7' } },
-        { yAxis: 33.4, lineStyle: { color: 'rgba(255,125,0,0.55)', type: 'dashed' }, label: { color: '#ff7d00', formatter: '33.4' } }
+        { yAxis: 2000/24, lineStyle: { color: '#ff7d00', type: 'dashed' }, label: { formatter: '83.33' } },
+        { yAxis: 125, lineStyle: { color: '#f53f3f', type: 'dashed' }, label: { formatter: '125' } }
       ]
     };
     return o;
@@ -8386,19 +8442,19 @@ UI_HTML = """<!DOCTYPE html>
   var currentSource = 'latency';
   function fetchData() {
     fetch('/api/data' + (fullView ? '?all=1' : '')).then(function (r) { return r.json(); }).then(function (d) {
-      currentSource = d.source;
+      currentSource = d.meta.source || d.source;
+      originMs = d.t0;
       document.getElementById('tagSource').textContent = '源: ' + d.source;
       document.getElementById('tagLayer').textContent = '图层: ' + (d.meta.layer || d.meta.pkg || '-');
       document.getElementById('tagWindow').textContent = '窗口: ' + (d.meta.window_s || '-') + 's';
-      document.getElementById('cAvg').textContent = d.stats.avg_fps;
-      document.getElementById('cP95').textContent = d.stats.p95_frame_ms + 'ms';
-      document.getElementById('cP99').textContent = d.stats.p99_frame_ms + 'ms';
-      document.getElementById('cJank').textContent = d.stats.jank;
-      document.getElementById('cBig').textContent = d.stats.big_jank;
-      document.getElementById('cDrop').textContent = d.stats.drop;
-      document.getElementById('cFrames').textContent = d.stats.frames;
+      document.getElementById('cAvg').textContent = metric(d.stats.avg_fps);
+      document.getElementById('cP95').textContent = metric(d.stats.p95_frame_ms, 'ms');
+      document.getElementById('cP99').textContent = metric(d.stats.p99_frame_ms, 'ms');
+      document.getElementById('cJank').textContent = metric(d.stats.jank);
+      document.getElementById('cBig').textContent = metric(d.stats.big_jank);
+      document.getElementById('cDrop').textContent = metric(d.stats.drop);
+      document.getElementById('cFrames').textContent = d.stats.frames_known === false ? '--' : d.stats.frames;
       document.getElementById('cTime').textContent = d.elapsed_s + 's';
-      refreshMs = d.meta.refresh_ms || 16.7;
       var dot = document.getElementById('statusDot');
       dot.className = 'dot ' + (d.running ? (d.paused ? 'pause' : 'on') : 'off');
       document.getElementById('statusText').textContent = d.error ? ('错误: ' + d.error) : (d.source === 'replay' ? '回放' : (d.running ? '采集中' : '已停止'));
@@ -8416,7 +8472,7 @@ UI_HTML = """<!DOCTYPE html>
   });
   document.getElementById('btnPause').addEventListener('click', function () {
     paused = !paused;
-    this.textContent = paused ? '继续' : '暂停';
+    this.textContent = paused ? '继续刷新' : '暂停刷新';
     if (paused) clearInterval(timer); else timer = setInterval(fetchData, intervalMs);
   });
   document.getElementById('btnSave').addEventListener('click', function () {
@@ -8435,29 +8491,25 @@ UI_HTML = """<!DOCTYPE html>
 
   // 鼠标拖选区间统计（PerfDog 风格）：brush 配置随 buildFpsOpt 下发，此处只挂事件
   fpsChart.on('brushSelected', function (e) {
+    var id = ++selectionId, box = document.getElementById('cSel');
     var areas = (e.batch && e.batch[0] && e.batch[0].areas) || e.areas;
-    if (!areas || !areas.length || !areas[0].coordRange) { document.getElementById('cSel').textContent = '未选择'; return; }
-    var r = areas[0].coordRange, t0 = Math.min(r[0], r[1]), t1 = Math.max(r[0], r[1]);
-    var ft = [], fpsN = 0, fps18 = 0, fps25 = 0;
-    for (var i = 0; i < all.t.length; i++) {
-      if (all.t[i] >= t0 && all.t[i] <= t1) ft.push(all.ft[i]);
-    }
-    for (var j = 0; j < all.fps_t.length; j++) {
-      if (all.fps_t[j] >= t0 && all.fps_t[j] <= t1 && Number.isFinite(all.fps[j])) {
-        fpsN++;
-        if (all.fps[j] >= 18) fps18++;
-        if (all.fps[j] >= 25) fps25++;
-      }
-    }
-    var s = intervalStats(ft);
-    var sec = (t1 - t0) / 1000;
-    document.getElementById('cSel').innerHTML =
-      (sec > 0 ? sec.toFixed(1) + 's | ' : '') +
-      '帧' + s.n + ' | Avg ' + s.avg.toFixed(1) +
-      ' | FPS≥18 ' + (fpsN ? (fps18 * 100 / fpsN).toFixed(1) + '%' : '--') +
-      ' | FPS≥25 ' + (fpsN ? (fps25 * 100 / fpsN).toFixed(1) + '%' : '--') +
-      ' | P95 ' + s.p95.toFixed(1) + 'ms | P99 ' + s.p99.toFixed(1) + 'ms' +
-      ' | Jank ' + s.jank + ' | Big ' + s.big;
+    var r = areas && areas.length && areas[0].coordRange;
+    if (!r) { box.textContent = '未选择'; return; }
+    var x = Array.isArray(r[0]) ? r[0] : r;
+    var t0 = Math.min(x[0], x[1]), t1 = Math.max(x[0], x[1]);
+    fetch('/api/selection?start=' + t0 + '&end=' + t1)
+      .then(function (res) { if (!res.ok) throw Error(); return res.json(); })
+      .then(function (s) {
+        if (id !== selectionId) return;
+        var shares = s.fps_shares || [];
+        box.textContent = '[' + ((t0 - originMs) / 1000).toFixed(3) + ', ' +
+          ((t1 - originMs) / 1000).toFixed(3) + ') s | 帧' +
+          (s.frames_known === false ? '--' : s.frames) + ' | Avg ' + metric(s.avg_fps) +
+          ' | FPS≥18 ' + metric(shares[0], '%') + ' | FPS≥25 ' + metric(shares[1], '%') +
+          ' | P95 ' + metric(s.p95_frame_ms, 'ms') + ' | P99 ' + metric(s.p99_frame_ms, 'ms') +
+          ' | 估算 Jank ' + metric(s.jank) + ' | BigJank ' + metric(s.big_jank) +
+          ' | Drop ' + metric(s.drop);
+      }).catch(function () { if (id === selectionId) box.textContent = '区间统计不可用'; });
   });
 
   // ---- 设备/应用/数据源选择与配置记忆 ----
@@ -8524,50 +8576,61 @@ UI_HTML = """<!DOCTYPE html>
 
 # ---------------------------------------------------------------- 采集流程
 
+def presentation_report(segments, column=1):
+    times, durations, breaks = [], [], []
+    # Subtract while still in integer nanoseconds so epoch-size values do
+    # not move an endpoint to the other side of a second boundary.
+    origin = next((segment[1] for segment in segments if len(segment) >= 2), 0)
+    for segment in segments:
+        if len(segment) < 2:
+            continue
+        if times:
+            breaks.append((segment[1] - origin) / 1e6)
+        times.extend((t - origin) / 1e6 for t in segment[1:])
+        durations.extend(frame_times_ms_from_presents(segment))
+    meta = {"frame_column": column, "sample_breaks": {"fps": breaks}}
+    return frame_report({"t": times, "ft": durations}, meta, 0)
+
+
 def collect_latency(adb, serial, layer, duration, interval, out_path):
-    """latency 模式：周期采样 --latency，差分出新帧，输出实时 FPS 曲线 + 汇总。"""
+    """Poll the history ring. The first read is a baseline, never part of the result."""
     interval = min(normalize_sample_interval(interval), 1.0)
     print("采集图层: %s" % layer)
     print("目标时长: %ss, 采样间隔: %ss" % (duration, interval))
-    period, _ = fetch_latency(adb, serial, layer)
+    period, rows = fetch_latency(adb, serial, layer)
     refresh_ms = (period / 1e6) if period else REFRESH_MS_DEFAULT
-    print("refresh period: %.2f ms" % refresh_ms)
-
-    presents_all = []
-    last_max = 0
-    t_end = time.time() + duration
-    print("time\t\tfps(1s)\tframe_ms(avg)\tframes")
+    column = 1 if present_times(rows, 1) or not present_times(rows, 2) else 2
+    segments = [present_times(rows, column)[-1:]]
+    print("时间\t\t最近完整秒 [起,止)\tFPS")
     deadline = time.monotonic()
-    while time.time() < t_end:
-        _, frames = fetch_latency(adb, serial, layer)
-        pts = present_times(frames)
-        new = [t for t in pts if t > last_max]
-        last_max = pts[-1] if pts else last_max
-        presents_all.extend(new)
-        if len(presents_all) >= 2:
-            span_s = (presents_all[-1] - presents_all[0]) / 1e9
-            fps = (len(presents_all) - 1) / span_s if span_s > 0 else 0
-        else:
-            fps = 0.0
-        times = frame_times_ms_from_presents(presents_all)
-        avg_ms = statistics.mean(times) if times else 0.0
-        print("%s\t%.2f\t%.2f\t\t%d" % (
-            time.strftime("%H:%M:%S"), fps, avg_ms, len(presents_all)))
-        deadline += interval
-        time.sleep(max(0.0, deadline - time.monotonic()))
-        if deadline < time.monotonic():
-            deadline = time.monotonic()
-
-    times = frame_times_ms_from_presents(presents_all)
-    fps_pts = fps_per_second(presents_all)
-    duration_s = max((presents_all[-1] - presents_all[0]) / 1e9, 1e-6) if len(presents_all) >= 2 else duration
-    s = summarize(times, duration_s, refresh_ms, fps_pts)
-    print("\n===== 汇总（口径: present 上屏时间戳） =====")
-    print_stats(s)
+    end = deadline + duration
+    printed = 0
+    while deadline < end:
+        deadline = min(end, deadline + interval)
+        time.sleep(max(0, deadline - time.monotonic()))
+        _, rows = fetch_latency(adb, serial, layer)
+        pts = present_times(rows, column)
+        if not pts:
+            continue
+        segment = segments[-1]
+        if segment and segment[-1] in pts:
+            segment.extend(pts[bisect_right(pts, segment[-1]):])
+        elif not segment or pts[-1] > segment[-1]:
+            # A missing predecessor is unobserved time, even if the new ring
+            # contains many valid internal pairs.
+            segments.append(pts)
+        report = presentation_report(segments, column)
+        for t, fps in zip(report["fps_t"][printed:], report["fps"][printed:]):
+            start = t / 1000
+            print("%s\t[%g, %g)\t%g" % (time.strftime("%H:%M:%S"), start, start + 1, fps))
+        printed = len(report["fps"])
+    stats = presentation_report(segments, column)["stats"]
+    print("\n===== %s汇总 =====" % ("上屏时间" if column == 1 else "帧就绪时间"))
+    print_stats(stats)
     if out_path:
-        write_csv(out_path, presents_all, refresh_ms)
+        write_segments(out_path, segments, refresh_ms, column)
         print("CSV 已保存: %s" % out_path)
-    return s
+    return stats
 
 
 def collect_timestats(adb, serial, pkg, duration):
@@ -8621,51 +8684,62 @@ def collect_gfxinfo(adb, serial, pkg, duration, out_path):
     rows0 = parse_gfxinfo_framestats(fetch_gfxinfo_framestats(adb, serial, pkg))
     time.sleep(duration)
     rows1 = parse_gfxinfo_framestats(fetch_gfxinfo_framestats(adb, serial, pkg))
-    all_rows = rows0 + rows1
-    if not all_rows:
-        print("framestats 无数据：该版本/设备对非 debuggable 应用可能不开放，建议改用 timestats 源。")
+    before = sorted({r[13] for r in rows0 if r[13] > 0})
+    after = sorted({r[13] for r in rows1 if r[13] > 0})
+    if before:
+        after = [t for t in after if t >= before[-1]]
+    if len(after) < 2:
+        print("framestats 无有效的新增帧间隔。")
         return None
-    times = gfxinfo_frame_times_ms(all_rows)
-    if not times:
-        print("framestats 时间戳全为 0：该应用非 debuggable，数据被系统限制，建议改用 timestats 源。")
-        return None
-    duration_s = duration
-    fps_pts = fps_per_second([r[13] for r in all_rows if r[13] > 0])
-    s = summarize(times, duration_s, REFRESH_MS_DEFAULT, fps_pts)
-    print("\n===== gfxinfo framestats 汇总 =====")
-    print_stats(s)
+    stats = presentation_report([after])["stats"]
+    print("\n===== gfxinfo 帧完成时间估算，非上屏时间 =====")
+    print_stats(stats)
     if out_path:
         with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
             w.writerow(["frame_completed_ns", "frame_ms"])
-            ts = [r[13] for r in all_rows if r[13] > 0]
-            for i in range(1, len(ts)):
-                w.writerow([ts[i], round((ts[i] - ts[i - 1]) / 1e6, 3)])
+            w.writerows(zip(after[1:], frame_times_ms_from_presents(after)))
         print("CSV 已保存: %s" % out_path)
-    return s
+    return stats
+
+
+def metric_text(value, suffix=""):
+    return "--" if value is None else str(value) + suffix
 
 
 def print_stats(s):
     frames = str(s["frames"]) if s.get("frames_known", True) else "未知"
-    print("  总帧数: %s    采集时长: %.2fs" % (frames, s["duration_s"]))
-    print("  Avg FPS: %.2f    P95 帧间隔: %.2fms    P99: %.2fms    最大: %.2fms" %
-          (s["avg_fps"], s["p95_frame_ms"], s["p99_frame_ms"], s["max_frame_ms"]))
-    print("  Jank(>2×帧预算): %d    BigJank(>125ms): %d    Drop(相邻FPS降>8): %d" %
-          (s["jank"], s["big_jank"], s["drop"]))
-    print("  慢帧(≥%sms): %d (%.2f%%)" % (SLOW_FRAME_MS, s["slow50"], s["slow50_pct"]))
-    if s.get("histogram_approximate"):
-        print("  注：帧耗时百分位和卡顿数来自毫秒直方图桶，为近似值。")
+    print("  总帧数 %s    有效时长 %.2fs" % (frames, s["duration_s"]))
+    print("  Avg FPS %s    P95 %s    P99 %s    最大 %s" %
+          (metric_text(s["avg_fps"]), metric_text(s["p95_frame_ms"], "ms"),
+           metric_text(s["p99_frame_ms"], "ms"), metric_text(s["max_frame_ms"], "ms")))
+    if s.get("jank") is not None:
+        print("  Jank %d    BigJank %d    Drop %s    估算 %s（前三帧均值×2，命中后重建基线）" %
+              (s["jank"], s["big_jank"], metric_text(s["drop"]), s["jank_method"]))
+    else:
+        print("  Jank / BigJank 不可用，缺少有序逐帧间隔")
+    if s["slow50"] is not None:
+        print("  慢帧(≥%sms) %d (%.2f%%)" % (SLOW_FRAME_MS, s["slow50"], s["slow50_pct"]))
+    if s.get("histogram_approximate") and s.get("p95_frame_ms") is not None:
+        print("  帧耗时与慢帧数按毫秒直方图估算。")
+
+
+def write_segments(out_path, segments, refresh_ms, column):
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["present_time_ns", "frame_time_ms", "refresh_ms", "frame_column", "frame_break"])
+        started = False
+        for presents in segments:
+            if len(presents) < 2:
+                continue
+            w.writerow([presents[0], "", refresh_ms, column, ""])
+            for i, ms in enumerate(frame_times_ms_from_presents(presents)):
+                w.writerow([presents[i + 1], ms, refresh_ms, column, int(started and i == 0)])
+            started = True
 
 
 def write_csv(out_path, presents, refresh_ms=REFRESH_MS_DEFAULT):
-    times = frame_times_ms_from_presents(presents)
-    with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        w.writerow(["present_time_ns", "frame_time_ms", "refresh_ms"])
-        for i in range(1, len(presents)):
-            w.writerow([presents[i], times[i - 1], refresh_ms])
-        if presents:
-            w.writerow([presents[0], "", refresh_ms])
+    write_segments(out_path, [presents], refresh_ms, 1)
 
 
 # ---------------------------------------------------------------- 诊断
@@ -8904,7 +8978,7 @@ desired2present histogram is as below:
         [1000, 60, 60.0, {16: 60}, 1.0],
         [2000, 30, 30.0, {33: 30}, 1.0]], fps_points=[60, 30])
     assert summary["frames"] == 90 and summary["avg_fps"] == 45.0, summary
-    assert summary["p95_frame_ms"] == 33.0 and summary["drop"] == 1, summary
+    assert summary["p95_frame_ms"] == 33.0 and summary["jank"] is None, summary
 
     gf_sample = """Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,AnimationStart,PerformTraversalsStart,DrawStart,SyncQueued,SyncStart,IssueDrawCommandsStart,SwapBuffers,FrameCompleted,DequeueBufferDuration,QueueBufferDuration,GpuCompleted,DisplayPresentTime
 0 1693000000000000000 1693000000000000000 0 0 1693000000000000000 1693000000000000000 1693000000000000000 1693000000000000000 1693000000000000000 1693000000000000000 1693000000000000000 1693000000000000000 1693000000016666666 1000000 2000000 1693000000016666666 1693000000016666666
@@ -8917,8 +8991,8 @@ desired2present histogram is as below:
 
     s = summarize([16.7, 16.7, 16.7, 33.4, 16.7, 130.0], 0.1)
     assert s["jank"] == 1 and s["big_jank"] == 1 and s["slow50"] == 1, s
-    # 60 帧 × 16.67ms ≈ 1 秒，应聚合为 1 个 FPS 点且值 = 60
-    fp = fps_per_second([i * 16666666 for i in range(60)])
+    # A baseline and a right-side witness are needed to verify a complete second.
+    fp = fps_per_second([i * 16666667 for i in range(62)])
     assert fp == [60], fp
 
     # 功耗输出解析：三行依次为 current_now/voltage_now/capacity
@@ -9349,6 +9423,9 @@ def main():
     ap.add_argument("--out", default=None, help="CLI 输出 CSV 路径，配合 --load 从历史会话新建 CSV")
     ap.add_argument("--save", default=None, help="UI 模式会话保存路径（默认自动生成）")
     ap.add_argument("--load", default=None, help="加载历史会话 JSON 回放/统计（可加 --ui 看曲线）")
+    ap.add_argument("--range", nargs=2, type=float, metavar=("START", "END"),
+                    help="配合 --load 选择相对录制零点的秒数 [START, END)")
+    ap.add_argument("--seconds-out", help="配合 --load 新建逐秒明细 CSV，缺少连续整秒时 FPS 留空")
     ap.add_argument("--gpu-feed", help="Android UI 读取同设备的本地 GPU JSONL 实时流")
     ap.add_argument("--ui", action="store_true", help="启动原生桌面 UI（实时图表 + 鼠标框选区间统计）")
     ap.add_argument("--port", type=int, default=8765, help="兼容旧命令的保留参数（原生 UI 不使用端口）")
@@ -9359,6 +9436,10 @@ def main():
     ap.add_argument("--selftest", action="store_true", help="内置样例自测解析器")
     ap.add_argument("--no-browser", action="store_true", help="兼容旧命令的保留参数（原生 UI 不打开浏览器）")
     args = ap.parse_args()
+    if (args.range or args.seconds_out) and (not args.load or args.ui):
+        ap.error("--range / --seconds-out 用于离线 --load 统计")
+    if args.seconds_out and args.out:
+        ap.error("请选择 --seconds-out 逐秒明细或 --out 时序 CSV")
     if args.gpu_feed and (not args.ui or args.load or args.ios):
         ap.error("--gpu-feed 仅适用于 Android --ui 实时采集")
 
@@ -9380,7 +9461,24 @@ def main():
         if args.ui:
             launch_native_ui(hub, args.adb, args.save, ios_tool=args.ios_tool)
             return
+        snap = hub.snapshot(all_data=True)
+        try:
+            lo, hi = relative_range(snap["t0"], args.range)
+            if args.range:
+                first, last = series_bounds_ms(snap["series"])
+                if first is None or lo > last or hi <= first:
+                    raise ValueError("选区与实际采样时间没有交集。")
+            if args.seconds_out or args.range:
+                report = selected_frames(snap, lo, hi)
+                if args.seconds_out:
+                    export_seconds(args.seconds_out, report, snap["t0"])
+                    print("已新建逐秒明细 %s" % args.seconds_out)
+        except (ValueError, OSError) as exc:
+            raise ToolError(str(exc)) from exc
         if args.out:
+            if args.range:
+                meta, series = select_session(snap["meta"], series, lo, hi)
+                hub.replay_meta, hub.replay_series = meta, series
             content = export_csv(hub, series.get("annotations") or series.get("tags"),
                                  series.get("interval_marks"))
             try:
@@ -9390,7 +9488,6 @@ def main():
                 raise ToolError("无法新建 CSV 文件 %s" % exc) from exc
             print("CSV 已保存: %s" % args.out)
             return
-        snap = hub.snapshot(all_data=True)
         print("== 历史会话统计 ==")
         print("文件: %s" % args.load)
         if meta.get("source") == "perfdog":
@@ -9402,9 +9499,11 @@ def main():
             return
         print("设备: %s | 包: %s | 图层: %s | 源: %s" %
               (meta.get("device"), meta.get("pkg"), meta.get("layer"), meta.get("source")))
-        print_stats(snap["stats"])
-        print("FPS 点: %d | 帧数据: %d | 功耗点: %d" %
-              (len(snap["series"]["fps"]), len(snap["series"]["t"]), len(snap["series"]["power"])))
+        if args.range:
+            print("相对时间 [%g, %g) s" % tuple(args.range))
+        current = report if args.range or args.seconds_out else snap["series"]
+        print_stats(current.get("stats", snap["stats"]))
+        print("FPS 窗口数 %d" % len(current["fps"]))
         return
 
     # UI 模式：设备/应用在界面内选择，未连接设备也能打开 UI；
@@ -9449,7 +9548,7 @@ def main():
                             "source": hub.source, "interval": hub.interval,
                             "window_s": hub.window_s,
                             "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-                    meta["refresh_ms"] = snap["meta"].get("refresh_ms")
+                    meta.update(snap["meta"])
                     meta["device_clock"] = snap["meta"].get("device_clock")
                     meta["chip"] = hub.chip_info
                     meta["gpu_available"] = hub.gpu_available

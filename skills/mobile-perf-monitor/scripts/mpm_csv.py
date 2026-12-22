@@ -20,6 +20,7 @@ def load(app, path):
     refresh = None
     frame_column = None
     legacy_rss = False
+    metadata = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         rows = csv.DictReader(stream)
         keys = set(rows.fieldnames or ())
@@ -55,7 +56,7 @@ def load(app, path):
             period = value(row, "refresh_ms")
             if period is not None:
                 if period <= 0 or (refresh is not None and refresh != period):
-                    raise ValueError("CSV 刷新周期无效或不一致，无法确定 Jank 阈值。")
+                    raise ValueError("CSV 刷新周期无效或不一致。")
                 refresh = period
             col = value(row, "frame_column")
             if col is not None:
@@ -64,6 +65,14 @@ def load(app, path):
                 frame_column = int(col)
             if cli:
                 t /= 1e6
+            if row.get("frame_metadata"):
+                extra = json.loads(row["frame_metadata"])
+                if metadata or not isinstance(extra, dict):
+                    raise ValueError("CSV 帧窗口元数据无效或重复。")
+                metadata = {key: extra[key] for key in ("fps_origin_ms", "selected_range_ms",
+                            "frame_context", "sample_breaks") if key in extra}
+            if value(row, "frame_break") == 1:
+                metadata.setdefault("sample_breaks", {}).setdefault("fps", []).append(t)
             ft = value(row, "frame_time_ms")
             if ft is not None and ft > 0:
                 records.append((t, ft))
@@ -127,4 +136,4 @@ def load(app, path):
             frame_column = "csv_interval"
         return {"platform": "ios" if ios else "android", "source": source,
                 "refresh_ms": refresh, "legacy_rss": legacy_rss,
-                "frame_column": frame_column}, dict(s)
+                "frame_column": frame_column, **metadata}, dict(s)

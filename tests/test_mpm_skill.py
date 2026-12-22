@@ -54,9 +54,10 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(rows[300]["meminfo_rss_mb"], "240")
         self.assertFalse(rows[800]["app_rss_mb"])
         self.assertFalse(rows[1100]["meminfo_rss_mb"])
-        for bounds, expected in [((), 3), (("--range", 0, 1), 1)]:
+        for bounds in [(), ("--range", 0, 1)]:
             a, b = [self.cmd("summary", p, "--focus", "all", *bounds) for p in (path, out)]
-            self.assertEqual(a["frames"]["jank"], expected)
+            self.assertEqual(a["frames"]["jank"], 0)  # timestamps have gaps, no baseline
+            self.assertEqual(a["frames"]["slow50"], 0 if bounds else 1)
             self.assertEqual(a["frames"], b["frames"])
             self.assertEqual(a["metrics"], b["metrics"])
             self.assertEqual(b["metrics"]["meminfo_rss_MiB"]["n"], 2)
@@ -70,7 +71,8 @@ class SkillTests(unittest.TestCase):
         a, b = [self.cmd("summary", p, "--range", 0, 1.5) for p in (path, self.export(path))]
         self.assertEqual(a["frames"], b["frames"])
         self.assertEqual(a["metrics"], b["metrics"])
-        self.assertEqual(b["frames"]["jank"], 1)
+        self.assertEqual(b["frames"]["jank"], 0)
+        self.assertEqual(b["frames"]["frames"], 1)
         self.assertEqual(b["metrics"]["app_rss_MiB"]["mean"], 199)
         self.assertEqual(b["metrics"]["meminfo_rss_MiB"]["mean"], 232.5)
 
@@ -89,7 +91,7 @@ class SkillTests(unittest.TestCase):
             self.assertEqual(b["metrics"]["app_rss_MiB"]["n"], 2)
             self.assertEqual(b["metrics"]["battery_C"]["mean"], 36 if bounds else 33.5)
             if not bounds:
-                self.assertEqual(b["frames"]["fps_samples"], 3)
+                self.assertEqual(b["frames"]["fps_samples"], 0)  # 50 ms cannot prove a complete second
                 self.assertNotIn("drop", b["frames"])
 
     def test_offline_export_from_load_does_not_overwrite(self):
@@ -107,7 +109,7 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(out.read_bytes(), saved)
         self.assertIn(b"evt", saved)
-        self.assertEqual(self.cmd("summary", out)["frames"]["jank"], 1)
+        self.assertEqual(self.cmd("summary", out)["frames"]["jank"], 0)
 
     def test_old_rss_rows_are_not_added_twice_and_refresh_is_not_invented(self):
         out = self.tmp / "old.csv"
@@ -117,7 +119,8 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["app_rss_MiB"]["n"], 2)
         self.assertEqual(report["metrics"]["app_rss_MiB"]["mean"], 106)
         self.assertEqual(report["metrics"]["meminfo_rss_MiB"]["n"], 1)
-        self.assertTrue(any("默认帧预算" in x for x in report["notes"]))
+        self.assertFalse(any("默认帧预算" in x for x in report["notes"]))
+        self.assertNotIn("jank_threshold_ms", report["frames"])
         self.assertTrue(any("旧 CSV" in x for x in report["notes"]))
 
     def test_aggregate_csv_keeps_histogram_and_never_invents_jank(self):
@@ -129,12 +132,18 @@ class SkillTests(unittest.TestCase):
                                 fps_ts_ms=[1000], fps=[30])
             a, b = [self.cmd("summary", p)["frames"] for p in (path, self.export(path))]
             self.assertEqual(a, b)
-            self.assertEqual(b.get("jank"), 3 if hist else None)
+            for key in ("jank", "big_jank", "jank_method"):
+                self.assertNotIn(key, b)
+            if hist:
+                self.assertEqual(b["slow50"], 1)
 
     def test_latency_cli_keeps_full_precision_and_rejects_conflicting_budgets(self):
         out = self.tmp / "cli.csv"
         app.write_csv(str(out), [1000000000, 1016666666, 1033333333], 8.333333)
-        self.assertEqual(self.cmd("summary", out)["frames"]["jank"], 1)
+        self.assertEqual(self.cmd("summary", out)["frames"]["jank"], 0)
+        with out.open(encoding="utf-8-sig") as f:
+            self.assertEqual([r["frame_time_ms"] for r in csv.DictReader(f) if r["frame_time_ms"]],
+                             ["16.666666", "16.666667"])
         for period in ("0", "-1", "nan", "8.3"):
             out.write_text("present_time_ns,frame_time_ms,refresh_ms\n"
                            "1020000000,20,16.7\n1040000000,20," + period + "\n")
@@ -172,6 +181,22 @@ class SkillTests(unittest.TestCase):
         csv.write_text(app.export_csv(hub), encoding="utf-8-sig")
         other = self.cmd("summary", csv, "--focus", "gpu")
         self.assertEqual(other["metrics"], report["metrics"])
+
+    def test_gpu_recording_retains_startup_timing_and_triangles_in_replay(self):
+        timing = {"timing": {"polygon_window_ms": 1000}}
+        snap = {"meta": {"pkg": "test.game"}, "kgsl_startup": timing,
+                "series": {"gpu_triangles_per_frame": [[1000, 90000], [2000, 120000]]}}
+        with patch.object(mpm_capture, "make_hub") as make_hub, \
+                patch.object(mpm_capture, "collect", return_value=(snap, 2, [])):
+            make_hub.return_value.source = "latency"
+            result = self.cmd("record", "--pkg", "test.game", "--serial", "offline",
+                              "--seconds", 2, "--preset", "gpu", "--out", self.tmp / "gpu.json")
+        path = Path(result["saved"])
+        meta, _ = app.load_session(str(path))
+        self.assertEqual(meta["kgsl_startup"], timing)
+        for recording in (path, self.export(path)):
+            summary = self.cmd("summary", recording, "--focus", "gpu")
+            self.assertEqual(summary["metrics"]["gpu_triangles_per_frame"]["mean"], 105000)
 
     def test_power_selection_missing_charging_and_zero_baseline(self):
         path = self.session(power=[[0, 10, 50, 2000, 90, "sysfs-plugged"],
@@ -212,10 +237,10 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(first["marks"][0][2], "scene")
         self.assertEqual(first["hot_threads"][0]["name"], "game")
         total = self.cmd("summary", a)
-        self.assertEqual(total["frames"]["drop"], 0)
+        self.assertNotIn("drop", total["frames"])  # no two verified full seconds
         self.assertEqual(total["frames"]["worst_frames_s_ms"][0], [1, 180])
         comp = self.cmd("compare", a, b)
-        self.assertNotIn("jank_per_min", comp["diff"])
+        self.assertEqual(comp["diff"]["jank_per_min"], [0, 0, 0])  # refresh-independent
         self.assertEqual(comp["diff"]["avg_fps"][2], 0)
 
     def test_recent_skips_non_session_and_bad_csv(self):

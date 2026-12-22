@@ -2,6 +2,7 @@
 MobilePerfMonitor_config.json
 fps_config.json
 sessions/
+/outputs/**/*.xlsx
 *.json
 *.jsonl
 !examples/sample_session.json

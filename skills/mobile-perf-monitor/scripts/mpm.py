@@ -65,6 +65,8 @@ def parser():
         if name == "compare":
             cmd.add_argument("other", help="目标文件或 latest")
             cmd.add_argument("--other-range", type=float, nargs=2, metavar=("START", "END"))
+        else:
+            cmd.add_argument("--seconds-out", help="另存逐秒明细 CSV，要求有逐帧记录，拒绝覆盖")
         cmd.add_argument("--sessions", help="latest 使用的目录")
         cmd.add_argument("--range", type=float, nargs=2, metavar=("START", "END"),
                          help="相对录制起点的区间，单位秒，左闭右开")

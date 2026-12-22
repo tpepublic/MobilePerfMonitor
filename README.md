@@ -35,7 +35,9 @@ Android 实时录制按「图表管理」的勾选项[按需采集](docs/USAGE.m
 
 [小米 12 Pro 与 PerfDog 同步实测](docs/PERFDOG_MATCHED_XIAOMI12PRO.md)对比了电池放电功耗、逐帧时间和 7 项 GPU 计数器，并说明了两种 Swap 读数的差异。[后续温度与内存校准](docs/XIAOMI12PRO_CPU_MEMORY.md)记录了 CPU 传感器选择、可用内存公式及逐点验证结果。
 
-Android 默认按手机整秒统计 FPS，在同一个时间基准上记录电流与功耗。[小米 12 Pro 采样时间实测](docs/XIAOMI12PRO_CLOCK.md)对比了新旧版的采样偏差、独立 ADB 查询次数，以及与 PerfDog 同期记录的帧时间和整段能耗。
+Android 逐帧 FPS 曲线按录制零点的完整秒统计。用 `python -B src/MobilePerfMonitor.py --load 对局.json --range 0 770 --seconds-out 逐秒.csv` 离线复算并另存。Jank / BigJank 根据前三帧耗时估算，命中后重新积累三帧。详见[逐秒窗口、卡顿口径和回放复核](docs/FRAME_METRICS.md)。
+
+设备时钟仍用于电流与功耗等指标的时间匹配。[小米 12 Pro 采样时间实测](docs/XIAOMI12PRO_CLOCK.md)记录了校时、独立 ADB 查询次数、与 PerfDog 同期记录的帧时间及整段能耗。
 
 在红米 K30 Pro（Adreno 650）上，内置的 [KGSL 采集服务](docs/ADRENO650.md) 已验证七项整机实时曲线，包括 GPU 总读取带宽和纹理通路读取带宽。无需安装 APK 或启动 PerfDog。
 

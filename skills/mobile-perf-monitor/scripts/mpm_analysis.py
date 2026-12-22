@@ -1,4 +1,5 @@
 """Summarize through the desktop replay engine, retaining missing data and units."""
+from bisect import bisect_right
 from collections import Counter, defaultdict
 import math
 import statistics
@@ -29,10 +30,7 @@ def replay(app, path):
         if reverse:
             # Some older recordings have small clock corrections. Preserve every
             # measured frame interval; wall clock differences are not frame times.
-            pairs = sorted(zip(t, raw[v]), key=lambda p: p[0])
-            raw[k] = [p[0] for p in pairs]
-            raw[v] = [p[1] for p in pairs]
-            notes.append("%s 有 %d 处倒序，已按时间排列原始样本，局部对齐需谨慎。" % (k, reverse))
+            notes.append("%s 有 %d 处倒序，局部对齐需谨慎。" % (k, reverse))
         if k == "fps_ts_ms" and (reverse or len(set(t)) != len(t)):
             ambiguous_fps = True
             notes.append("FPS 窗口重复或倒序，不推断相邻掉帧或补算每帧指标。")
@@ -48,59 +46,52 @@ def replay(app, path):
     return meta, raw, snap, notes, ambiguous_fps
 
 
-def frames(app, meta, s, inside, rel, top, notes):
-    samples = [x for x in s["timestats_samples"] if inside(x[0])]
+def frames(meta, s, report, inside, rel, top, notes):
+    samples = report["timestats_samples"]
     pairs = [(t, v) for t, v in zip(s["t"], s["ft"]) if inside(t) and v > 0]
-    fps = [(t, v) for t, v in zip(s["fps_t"], s["fps"]) if inside(t)]
-    stamps, rates = [t for t, _ in fps], [v for _, v in fps]
-    source = meta.get("source")
-    refresh = meta.get("refresh_ms") or app.REFRESH_MS_DEFAULT
-    out = {}
-    if source in ("ios", "timestats") and samples:
-        if source == "ios":
-            out = app.summarize_ios_fps(samples, rates)
-        else:
-            out = app.summarize_timestats(samples, refresh, rates)
-        if not out.get("frames_known"):
-            out.pop("frames", None)
-        if source == "ios" or not any(r[3] for r in samples):
-            out = {k: out[k] for k in ("avg_fps", "duration_s", "frames", "drop") if k in out}
-        else:
-            notes.append("帧时间为 TimeStats 直方图近似值。")
-        if not any(r[2] is not None or r[1] is not None or r[3] for r in samples) and not rates:
-            out = {}
-    elif pairs and source not in ("ios", "timestats") and meta.get("platform") != "ios":
-        ft = [v for _, v in pairs]
-        if meta.get("frame_column"):
-            out = app.summarize_latency(ft, refresh, stamps, rates)
-        else:
-            elapsed = (pairs[-1][0] - pairs[0][0]) / 1000
-            out = app.summarize(ft, elapsed, refresh, rates)
-            if not elapsed:
-                out.pop("avg_fps", None)
-        if not rates:
-            out.pop("drop", None)
-        if top:
+    fps = list(zip(report["fps_t"], report["fps"]))
+    out = {k: v for k, v in report["stats"].items() if v is not None}
+    if report["windows"]:
+        out["fps_samples"] = len(fps)
+        out["partial_seconds"] = sum(w.status == "partial" for w in report["windows"])
+        out["gap_windows"] = sum(w.status == "gap" for w in report["windows"])
+        if pairs:
+            notes.append("Jank / BigJank 为 MPM 估算，前三帧动态基线，命中后重新积累三帧。")
+        elif not fps:
+            notes.append("所选范围没有有效逐帧样本。")
+        if meta.get("frame_column") == 2:
+            notes.append("本录制使用帧就绪时间，未提供实际呈现时间。")
+        if top and pairs:
             worst = {}
+            starts = [w.start_ms for w in report["windows"]]
             for t, v in pairs:
-                second = int(rel(t))
+                second = bisect_right(starts, t) - 1
                 if second not in worst or worst[second][1] < v:
-                    worst[second] = [rel(t), round(v, 2)]
-            out["worst_frames_s_ms"] = sorted(worst.values(), key=lambda row: -row[1])[:top]
-    elif rates:
-        out = {"avg_fps": round(statistics.mean(rates), 2)}
-        notes.append("FPS 为采样点均值，缺少可复原逐帧耗时的数据。")
-    if not out:
-        notes.append("所选范围没有帧率或帧时间样本。")
-        return {}
-    if "jank" in out:
-        out["jank_threshold_ms"] = round(refresh * app.JANK_MULT, 3)
-        if not meta.get("refresh_ms"):
-            notes.append("录制缺少刷新周期，Jank 使用工具默认帧预算。")
-    if rates:
-        out["fps_samples"] = len(rates)
-        if top:
+                    worst[second] = [rel(t), v]
+            out["worst_frames_s_ms"] = [[t, round(v, 2)] for t, v in
+                                        sorted(worst.values(), key=lambda row: -row[1])[:top]]
+        if top and fps:
+            out["lowest_fps_windows_s"] = [[rel(t), rel(t + 1000), v]
+                                           for t, v in sorted(fps, key=lambda p: p[1])[:top]]
+    elif samples or fps:
+        out = {k: out[k] for k in ("avg_fps", "duration_s", "frames", "p95_frame_ms",
+                                   "p99_frame_ms", "max_frame_ms", "slow50", "slow50_pct",
+                                   "histogram_approximate") if k in out}
+        if not report["stats"].get("frames_known"):
+            out.pop("frames", None)
+        if "p95_frame_ms" in out:
+            notes.append("帧时间为 TimeStats 直方图近似值，无法恢复逐帧卡顿。")
+        else:
+            for key in ("slow50_pct", "histogram_approximate"):
+                out.pop(key, None)
+        if not samples:
+            notes.append("FPS 为原始采样点均值，缺少可复原逐帧耗时的数据。")
+        out["fps_samples"] = len(fps)
+        if top and fps:
             out["lowest_fps_s_value"] = [[rel(t), v] for t, v in sorted(fps, key=lambda p: p[1])[:top]]
+    else:
+        notes.append("所选范围没有帧时间或完整的帧率采样窗口。")
+        return {}
     return out
 
 
@@ -222,11 +213,8 @@ def analyze(app, path, args, window):
     if first is None:
         raise ValueError("会话没有采样数据 " + path.name)
     origin = snap["t0"] if snap.get("t0") is not None else first
-    start, stop = float("-inf"), float("inf")
-    if window:
-        if not all(map(finite, window)) or not 0 <= window[0] < window[1]:
-            raise ValueError("时间区间应为非负的起点和更大的终点，单位为秒。")
-        start, stop = [origin + x * 1000 for x in window]
+    lo, hi = app.relative_range(origin, window)
+    start, stop = (lo, hi) if window else (float("-inf"), float("inf"))
     def inside(t):
         return start <= t < stop
     def rel(t):
@@ -239,8 +227,9 @@ def analyze(app, path, args, window):
         notes.append("CSV 不含设备时钟校准信息，跨录制对齐请优先用 JSON。")
     if meta.get("source") == "ios" or meta.get("platform") == "ios":
         notes.append("iOS FPS 为屏幕采样，不能据此推导逐帧卡顿。")
-    frame = frames(app, meta, s, inside, rel, args.top, notes)
-    if ambiguous_fps or frame.get("fps_samples", 0) < 2:
+    report = app.selected_frames(snap, lo, hi)
+    frame = frames(meta, s, report, inside, rel, args.top, notes)
+    if (ambiguous_fps and not report["windows"]) or frame.get("fps_samples", 0) < 2:
         frame.pop("drop", None)
     metrics, extra = measurements(app, meta, s, inside, rel, args.focus, args.top, notes)
     data = {"file": path.name, "platform": meta.get("platform") or ("ios" if meta.get("source") == "ios" else "android"),
@@ -250,7 +239,7 @@ def analyze(app, path, args, window):
         marks = []
         for mark in raw.get("interval_marks", []):
             a, b = mark["start_ms"], mark.get("end_ms")
-            if a < stop and (b is None or b >= start):
+            if a < stop and (b is None or b > start):
                 marks.append([rel(a), rel(b) if b is not None else None, str(mark.get("text", ""))[:100]])
         for mark in raw.get("annotations") or raw.get("tags") or []:
             if inside(mark["t"]):
@@ -262,6 +251,9 @@ def analyze(app, path, args, window):
             notes.append(str(warning)[:160])
     if notes:
         data["notes"] = notes
+    if getattr(args, "seconds_out", None):
+        app.export_seconds(args.seconds_out, report, origin)
+        data["seconds_csv"] = str(args.seconds_out)
     return data
 
 
@@ -277,16 +269,16 @@ def compare(a, b):
                 notes.append(k + " 不一致，需核对采样条件。")
     if a["file"] == b["file"] and a["range_s"] == b["range_s"]:
         notes.append("两次录制同名且区间相同，请核对是否重复选择。")
-    same_limit = a["frames"].get("jank_threshold_ms") == b["frames"].get("jank_threshold_ms")
-    if not same_limit:
-        notes.append("Jank 阈值不同，不直接比较 Jank。")
+    same_method = a["frames"].get("jank_method") == b["frames"].get("jank_method")
+    if not same_method:
+        notes.append("卡顿算法不同或缺少逐帧数据，跳过 Jank 和 BigJank 对比。")
     def numbers(d):
         f = d["frames"]
         values = {k: f[k] for k in ("avg_fps", "p95_frame_ms", "p99_frame_ms", "max_frame_ms",
                                      "slow50_pct") if k in f and finite(f[k])}
         if f.get("duration_s", 0) > 0:
             for k in ("jank", "big_jank", "drop"):
-                if k in f and (k != "jank" or same_limit):
+                if k in f and (k == "drop" or same_method):
                     values[k + "_per_min"] = round(60 * f[k] / f["duration_s"], 3)
         values.update({k: v["mean"] for k, v in d["metrics"].items()})
         return values
